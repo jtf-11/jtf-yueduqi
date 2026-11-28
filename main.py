@@ -1,18 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 TXT 小说阅读器（Kivy / Android）
-功能：
-  1. 导入手机内的 TXT 文件（SAF 文件选择器）
-  2. 自动识别「第X章/节/回/卷」等生成目录
-  3. 自动保存阅读进度（书签），下次打开自动跳转
-  4. 多种阅读背景主题切换 + 字号调节 + 行距调节
-  5. 自定义图片背景（可从手机相册选择）
-  6. 段落级 TTS 朗读：点击段落选起点，持续朗读直到手动停止
-  7. 书架管理：从书架删除书籍（含确认弹窗、清理文件）
 """
 import os
 import re
 import json
+import time
 import hashlib
 import traceback
 
@@ -44,44 +37,28 @@ if not IS_ANDROID:
 
 
 # ============================================================
-# 中文字体：Kivy 默认字体不含中文，必须显式加载
+# 中文字体
 # ============================================================
 def _register_cjk_font():
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = []
-
     for fn in ('NotoSansSC-Regular.otf', 'SourceHanSansCN-Regular.otf',
                'NotoSansCJK-Regular.ttc', 'DroidSansFallback.ttf',
                'msyh.ttf', 'msyh.ttc', 'simhei.ttf'):
         candidates.append(os.path.join(here, 'fonts', fn))
-
     if platform == 'win':
         win_fonts = os.path.join(os.environ.get('WINDIR', r'C:\Windows'), 'Fonts')
         candidates += [
             os.path.join(win_fonts, 'simhei.ttf'),
             os.path.join(win_fonts, 'msyh.ttc'),
-            os.path.join(win_fonts, 'msyhbd.ttc'),
             os.path.join(win_fonts, 'simkai.ttf'),
-            os.path.join(win_fonts, 'simfang.ttf'),
             os.path.join(win_fonts, 'simsun.ttc'),
-            os.path.join(win_fonts, 'Deng.ttf'),
         ]
-
     if platform == 'macosx':
-        candidates += [
-            '/System/Library/Fonts/PingFang.ttc',
-            '/System/Library/Fonts/STHeiti Light.ttc',
-            '/Library/Fonts/Arial Unicode.ttf',
-        ]
-
+        candidates += ['/System/Library/Fonts/PingFang.ttc']
     if platform == 'linux':
-        candidates += [
-            '/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
-            '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc',
-            '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
-            '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
-        ]
-
+        candidates += ['/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc',
+                       '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc']
     if IS_ANDROID:
         candidates += [
             '/system/fonts/NotoSansCJK-Regular.ttc',
@@ -90,7 +67,6 @@ def _register_cjk_font():
             '/system/fonts/DroidSansFallbackFull.ttf',
             '/system/fonts/DroidSansFallback.ttf',
         ]
-
     for p in candidates:
         if p and os.path.exists(p):
             try:
@@ -99,7 +75,7 @@ def _register_cjk_font():
                 return True
             except Exception as e:
                 print('[font] fail', p, e)
-    print('[font] WARNING: no CJK font found, Chinese may show as boxes.')
+    print('[font] WARNING: no CJK font found')
     return False
 
 
@@ -135,22 +111,25 @@ DARK_THEMES = {'dark', 'navy'}
 
 
 # ============================================================
-# 简单 Toast
+# Toast
 # ============================================================
 _toast = None
-def toast(msg, duration=1.6):
+def toast(msg, duration=1.8):
     global _toast
     try:
         if _toast:
             _toast.dismiss()
     except Exception:
         pass
-    pop = Popup(title='', separator_height=0, title_font=FONT_NAME,
-                content=L(text=msg, halign='center'),
-                size_hint=(0.75, 0.16), auto_dismiss=True)
-    _toast = pop
-    pop.open()
-    Clock.schedule_once(lambda dt: pop.dismiss(), duration)
+    try:
+        pop = Popup(title='', separator_height=0, title_font=FONT_NAME,
+                    content=L(text=msg, halign='center'),
+                    size_hint=(0.8, 0.18), auto_dismiss=True)
+        _toast = pop
+        pop.open()
+        Clock.schedule_once(lambda dt: pop.dismiss(), duration)
+    except Exception as e:
+        print('[toast error]', e)
 
 
 # ============================================================
@@ -174,10 +153,8 @@ def parse_chapters(text):
         if not title:
             continue
         chapters.append({'title': title, 'start': m.start()})
-
     if not chapters:
         return [{'title': '正文', 'start': 0}]
-
     if chapters[0]['start'] > 0 and text[:chapters[0]['start']].strip():
         chapters.insert(0, {'title': '开始', 'start': 0})
     else:
@@ -225,7 +202,7 @@ class Book:
 
 
 # ============================================================
-# TTS 引擎（仅 Android）
+# TTS
 # ============================================================
 _TTS_OK = False
 if IS_ANDROID:
@@ -241,11 +218,9 @@ if _TTS_OK:
     class _InitListener(PythonJavaClass):
         __javainterfaces__ = ['android/speech/tts/TextToSpeech$OnInitListener']
         __javacontext__ = 'app'
-
         def __init__(self, cb):
             super().__init__()
             self._cb = cb
-
         @java_method('(I)V')
         def onInit(self, status):
             self._cb(status)
@@ -253,19 +228,14 @@ if _TTS_OK:
     class _UttListener(PythonJavaClass):
         __javainterfaces__ = ['android/speech/tts/UtteranceProgressListener']
         __javacontext__ = 'app'
-
         def __init__(self, on_done):
             super().__init__()
             self._on_done = on_done
-
         @java_method('(Ljava/lang/String;)V')
-        def onStart(self, utteranceId):
-            pass
-
+        def onStart(self, utteranceId): pass
         @java_method('(Ljava/lang/String;)V')
         def onDone(self, utteranceId):
             self._on_done(utteranceId)
-
         @java_method('(Ljava/lang/String;I)V')
         def onError(self, utteranceId, errorCode):
             self._on_done(utteranceId)
@@ -327,10 +297,8 @@ class TTSEngine:
 
     def stop(self):
         if self._tts:
-            try:
-                self._tts.stop()
-            except Exception:
-                pass
+            try: self._tts.stop()
+            except Exception: pass
 
     def shutdown(self):
         if self._tts:
@@ -344,7 +312,7 @@ class TTSEngine:
 
 
 # ============================================================
-# 可点击段落 Label
+# 段落 Label
 # ============================================================
 class ParagraphLabel(ButtonBehavior, Label):
     index = NumericProperty(-1)
@@ -383,23 +351,20 @@ class ParagraphLabel(ButtonBehavior, Label):
 
 
 # ============================================================
-# 书架条目：左侧点击打开 / 右侧删除按钮
+# 书架条目
 # ============================================================
 class _OpenArea(ButtonBehavior, BoxLayout):
-    """左侧点击区：显示书名 + 已读章节，点击打开书籍。"""
     def __init__(self, book, on_open, **kw):
         super().__init__(**kw)
         self.orientation = 'vertical'
         self.padding = (dp(14), dp(8))
         self.spacing = dp(2)
         self.bind(on_release=lambda *a: on_open(book))
-
         prog = book.progress or {}
         ch_idx = prog.get('chapter', 0)
         ch_title = ''
         if book.chapters and 0 <= ch_idx < len(book.chapters):
             ch_title = book.chapters[ch_idx].get('title', '')
-
         self.add_widget(L(text=book.title, bold=True, font_size=sp(17),
                           color=(0.15, 0.15, 0.15, 1),
                           halign='left', valign='middle',
@@ -412,7 +377,6 @@ class _OpenArea(ButtonBehavior, BoxLayout):
 
 
 class BookItem(BoxLayout):
-    """一条书架记录：左点击打开，右删除。"""
     def __init__(self, book, on_open, on_delete, **kw):
         super().__init__(**kw)
         self.book = book
@@ -421,14 +385,11 @@ class BookItem(BoxLayout):
         self.height = dp(78)
         self.spacing = 0
         self.padding = 0
-
         with self.canvas.before:
             Color(1, 1, 1, 1)
             self._rect = Rectangle(pos=self.pos, size=self.size)
         self.bind(pos=self._sync, size=self._sync)
-
         self.add_widget(_OpenArea(book, on_open, size_hint_x=1))
-
         del_btn = B(text='删除',
                     size_hint=(None, 1), width=dp(64),
                     font_size=sp(13),
@@ -455,11 +416,16 @@ class LibraryScreen(Screen):
         self.bind(pos=self._sync_bg, size=self._sync_bg)
 
         root = BoxLayout(orientation='vertical')
-        top = BoxLayout(size_hint_y=None, height=dp(52), padding=(dp(12), 0))
+        top = BoxLayout(size_hint_y=None, height=dp(52), padding=(dp(10), 0),
+                        spacing=dp(4))
         top.add_widget(L(text='我的书架', font_size=sp(20), bold=True,
                          halign='left', valign='middle',
                          text_size=(None, None)))
-        top.add_widget(B(text='+ 导入 TXT', size_hint=(None, 1), width=dp(110),
+        top.add_widget(B(text='日志', size_hint=(None, 1), width=dp(50),
+                         font_size=sp(12),
+                         background_color=(0.6, 0.6, 0.6, 1),
+                         on_release=self._show_log))
+        top.add_widget(B(text='+ 导入', size_hint=(None, 1), width=dp(80),
                          font_size=sp(14),
                          on_release=lambda *a: self.app.pick_file()))
         root.add_widget(top)
@@ -470,19 +436,47 @@ class LibraryScreen(Screen):
         self.list_box.bind(minimum_height=self.list_box.setter('height'))
         self.sv.add_widget(self.list_box)
         root.add_widget(self.sv)
-
         self.add_widget(root)
 
     def _sync_bg(self, *a):
         self._bg.pos = self.pos
         self._bg.size = self.size
 
+    def _show_log(self):
+        path = getattr(self.app, '_debug_log_path', '')
+        try:
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                content = f.read()
+        except Exception as e:
+            content = '（无法读取日志: %s）' % e
+        if not content.strip():
+            content = '（日志为空）'
+        # 只显示最后 6000 字符，防止卡
+        if len(content) > 6000:
+            content = '...(前面省略)...\n' + content[-6000:]
+
+        popup = Popup(title='调试日志（可截图发给我）',
+                      title_font=FONT_NAME, size_hint=(0.96, 0.9))
+        box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
+        sv = ScrollView()
+        lbl = L(text=content, halign='left', valign='top',
+                size_hint_y=None, font_size=sp(11),
+                color=(0.1, 0.1, 0.1, 1))
+        lbl.bind(width=lambda *a: setattr(lbl, 'text_size', (lbl.width, None)),
+                 texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
+        sv.add_widget(lbl)
+        box.add_widget(sv)
+        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(42),
+                         on_release=lambda *a: popup.dismiss()))
+        popup.content = box
+        popup.open()
+
     def refresh(self):
         self.list_box.clear_widgets()
         books = self.app.library
         if not books:
             self.list_box.add_widget(
-                L(text='书架空空如也\n点击右上角「导入 TXT」添加小说',
+                L(text='书架空空如也\n点击右上角「+ 导入」添加小说',
                   halign='center', valign='middle', font_size=sp(15),
                   color=(0.55, 0.55, 0.55, 1), size_hint_y=None,
                   height=dp(180), text_size=(Window.width, None)))
@@ -496,27 +490,20 @@ class LibraryScreen(Screen):
         self.app.sm.transition = SlideTransition(direction='left')
         self.app.sm.current = 'reader'
 
-    # ---------- 删除确认 ----------
     def _confirm_delete(self, book):
-        content = BoxLayout(orientation='vertical', spacing=dp(10),
-                            padding=dp(12))
-        msg = L(text='确定删除《%s》吗？\n删除后无法恢复。' % book.title,
-                halign='center', valign='middle',
-                text_size=(dp(280), None))
-        content.add_widget(msg)
-
+        content = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(12))
+        content.add_widget(L(text='确定删除《%s》吗？\n删除后无法恢复。' % book.title,
+                             halign='center', valign='middle',
+                             text_size=(dp(280), None)))
         btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         popup = Popup(title='删除书籍', title_font=FONT_NAME,
                       content=content, size_hint=(0.82, 0.32))
-
         btns.add_widget(B(text='取消',
                           background_color=(0.55, 0.55, 0.55, 1),
                           on_release=lambda *a: popup.dismiss()))
-
         def do_del(*a):
             popup.dismiss()
             self.app.delete_book(book)
-
         btns.add_widget(B(text='删除',
                           background_color=(0.85, 0.3, 0.3, 1),
                           on_release=do_del))
@@ -525,7 +512,7 @@ class LibraryScreen(Screen):
 
 
 # ============================================================
-# 阅读页（结构与之前一致）
+# 阅读页
 # ============================================================
 class ReaderScreen(Screen):
     def __init__(self, **kw):
@@ -543,12 +530,10 @@ class ReaderScreen(Screen):
         self._restoring = False
         self._save_ev = None
         self._setting_save_ev = None
-
         self.tts = TTSEngine()
         self.tts.on_utterance_done = self._on_tts_done
         if self.tts.available:
             self.tts.init()
-
         self._build_ui()
         try:
             Window.bind(on_resize=self._on_window_resize)
@@ -566,7 +551,6 @@ class ReaderScreen(Screen):
         self.bind(pos=self._sync_bg, size=self._sync_bg)
 
         root = BoxLayout(orientation='vertical')
-
         self.top_bar = BoxLayout(size_hint_y=None, height=dp(50),
                                  padding=(dp(6), 0), spacing=dp(4))
         self.btn_back = B(text='←', size_hint=(None, 1), width=dp(46),
@@ -606,7 +590,6 @@ class ReaderScreen(Screen):
         for w in (self.btn_prev, self.btn_read, self.btn_settings, self.btn_next):
             self.bottom.add_widget(w)
         root.add_widget(self.bottom)
-
         self.add_widget(root)
 
     def _sync_bg(self, *a):
@@ -638,7 +621,6 @@ class ReaderScreen(Screen):
         self.apply_theme(book.theme)
         self.apply_font_size(book.font_size)
         self._update_bg_image()
-
         idx = book.progress.get('chapter', 0) if book.progress else 0
         if idx >= len(self.chapters):
             idx = 0
@@ -655,12 +637,10 @@ class ReaderScreen(Screen):
         start = ch['start']
         end = self.chapters[idx + 1]['start'] if idx + 1 < len(self.chapters) else len(self.book_text)
         text = self.book_text[start:end]
-
         self.lbl_chapter.text = ch['title']
         self.para_texts = split_paragraphs(text)
         self.selected_para = None
         self._render_paragraphs()
-
         self._restoring = True
         Clock.schedule_once(lambda dt: self._restore_scroll(scroll), 0.2)
 
@@ -836,13 +816,10 @@ class ReaderScreen(Screen):
         g = GridLayout(cols=1, size_hint_y=None, spacing=dp(2))
         g.bind(minimum_height=g.setter('height'))
         popup = Popup(title='目录（共 %d 章）' % len(self.chapters),
-                      title_font=FONT_NAME,
-                      content=box, size_hint=(0.9, 0.85))
-
+                      title_font=FONT_NAME, content=box, size_hint=(0.9, 0.85))
         def jump(i):
             popup.dismiss()
             self.load_chapter(i, 1.0)
-
         for i, ch in enumerate(self.chapters):
             btn = B(text=ch['title'], size_hint_y=None, height=dp(44),
                     font_size=sp(14), halign='left',
@@ -860,11 +837,9 @@ class ReaderScreen(Screen):
         box = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(10))
         popup = Popup(title='阅读设置', title_font=FONT_NAME,
                       content=box, size_hint=(0.92, 0.88))
-
         sv = ScrollView()
         inner = BoxLayout(orientation='vertical', spacing=dp(10),
-                          padding=(dp(6), dp(6)),
-                          size_hint_y=None)
+                          padding=(dp(6), dp(6)), size_hint_y=None)
         inner.bind(minimum_height=inner.setter('height'))
         sv.add_widget(inner)
         box.add_widget(sv)
@@ -885,12 +860,10 @@ class ReaderScreen(Screen):
                            size_hint_y=None, height=dp(30),
                            halign='left', text_size=(None, None)))
         img_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-        img_row.add_widget(B(text='📷 选择图片',
-                             font_size=sp(14),
+        img_row.add_widget(B(text='📷 选择图片', font_size=sp(14),
                              background_color=(0.3, 0.65, 0.9, 1),
                              on_release=lambda *a: self.app.pick_image()))
-        img_row.add_widget(B(text='🗑 清除图片',
-                             font_size=sp(14),
+        img_row.add_widget(B(text='🗑 清除图片', font_size=sp(14),
                              background_color=(0.85, 0.3, 0.3, 1),
                              on_release=lambda *a: (self.clear_bg_image(),
                                                      toast('已清除图片背景', 1.0))))
@@ -909,7 +882,6 @@ class ReaderScreen(Screen):
         inner.add_widget(fs_lbl)
         slider_fs = Slider(min=12, max=34, value=fs_val, step=1,
                            size_hint_y=None, height=dp(40))
-
         def _on_fs(inst, v):
             v = int(v)
             fs_lbl.text = '字号  %d' % v
@@ -924,7 +896,6 @@ class ReaderScreen(Screen):
         inner.add_widget(ls_lbl)
         slider_ls = Slider(min=1.0, max=2.5, value=ls_val, step=0.1,
                            size_hint_y=None, height=dp(40))
-
         def _on_ls(inst, v):
             v = round(float(v), 2)
             ls_lbl.text = '行距  %.1fx' % v
@@ -974,7 +945,6 @@ class ReaderScreen(Screen):
                 toast('已朗读到全书结尾')
                 self.stop_tts()
             return
-
         self._highlight_tts_para(self.tts_para)
         ok = self.tts.speak(self.para_texts[self.tts_para], 'p%d' % self.tts_para)
         if not ok:
@@ -1024,7 +994,15 @@ class NovelReaderApp(App):
         os.makedirs(self.books_dir, exist_ok=True)
         os.makedirs(self.images_dir, exist_ok=True)
 
+        self._debug_log_path = os.path.join(self.user_data_dir, 'debug.log')
+        try:
+            open(self._debug_log_path, 'w').close()
+        except Exception:
+            pass
+        self._log('=== app start ===')
+
         self._pending_cb = None
+        self._pending_request = None
         self.library = self.load_library()
 
         self.sm = ScreenManager(transition=SlideTransition())
@@ -1033,6 +1011,14 @@ class NovelReaderApp(App):
         self.sm.add_widget(self.library_screen)
         self.sm.add_widget(self.reader_screen)
         return self.sm
+
+    def _log(self, msg):
+        try:
+            with open(self._debug_log_path, 'a', encoding='utf-8') as f:
+                f.write('[%s] %s\n' % (time.strftime('%H:%M:%S'), msg))
+        except Exception:
+            pass
+        print('[DEBUG]', msg)
 
     def on_start(self):
         self.library_screen.refresh()
@@ -1051,7 +1037,6 @@ class NovelReaderApp(App):
         except Exception:
             pass
 
-    # ---------- 存储 ----------
     def load_library(self):
         try:
             with open(self.library_path, 'r', encoding='utf-8') as f:
@@ -1070,15 +1055,12 @@ class NovelReaderApp(App):
 
     # ---------- 删除书籍 ----------
     def delete_book(self, book):
-        """从书架彻底删除一本书：清空阅读页引用 + 删文件 + 删记录。"""
         rs = self.reader_screen
-        # 1) 如果当前阅读的正是这本书，清空阅读页状态
         if rs.book is not None and rs.book.id == book.id:
             try:
                 rs.stop_tts()
             except Exception:
                 pass
-            # 取消未触发的定时器
             for attr in ('_save_ev', '_setting_save_ev'):
                 ev = getattr(rs, attr, None)
                 if ev is not None:
@@ -1102,8 +1084,6 @@ class NovelReaderApp(App):
                 rs._bg_overlay_color.rgba = (0, 0, 0, 0)
             except Exception:
                 pass
-
-        # 2) 删除 txt 文件
         if book.filename:
             try:
                 p = os.path.join(self.user_data_dir, book.filename)
@@ -1111,8 +1091,6 @@ class NovelReaderApp(App):
                     os.remove(p)
             except Exception as e:
                 print('delete txt error:', e)
-
-        # 3) 删除背景图片
         if book.bg_image:
             try:
                 p = os.path.join(self.user_data_dir, book.bg_image)
@@ -1120,21 +1098,21 @@ class NovelReaderApp(App):
                     os.remove(p)
             except Exception as e:
                 print('delete bg error:', e)
-
-        # 4) 从书架移除并保存
         self.library = [b for b in self.library if b.id != book.id]
         self.save_library()
         self.library_screen.refresh()
         toast('已删除《%s》' % book.title)
 
-    # ---------- 文件选择 ----------
+    # ---------- 文件选择（含详细日志） ----------
     def pick_file(self):
+        self._log('pick_file clicked')
         if IS_ANDROID:
             self._pick_android('*/*', REQ_PICK_FILE, self._on_pick_txt)
         else:
             self._pick_desktop_txt()
 
     def pick_image(self):
+        self._log('pick_image clicked')
         if IS_ANDROID:
             self._pick_android('image/*', REQ_PICK_IMAGE, self._on_pick_image)
         else:
@@ -1149,52 +1127,104 @@ class NovelReaderApp(App):
             intent.setType(mime)
             intent.addCategory(Intent.CATEGORY_OPENABLE)
             self._pending_cb = cb
+            self._pending_request = req
+            self._log('pick_android: starting mime=%s req=%x' % (mime, req))
             try:
                 activity.unbind(on_activity_result=self._on_activity_result)
             except Exception:
                 pass
             activity.bind(on_activity_result=self._on_activity_result)
             PythonActivity.mActivity.startActivityForResult(intent, req)
+            self._log('pick_android: startActivityForResult OK')
         except Exception as e:
+            self._log('pick_android ERROR: %r' % e)
             toast('打开文件选择器失败: %s' % e)
 
     def _on_activity_result(self, requestCode, resultCode, intent):
-        if requestCode not in (REQ_PICK_FILE, REQ_PICK_IMAGE):
-            return
+        """回调中立即取 uri 字符串（intent 可能返回后失效），然后调度到 Kivy 线程。"""
         try:
-            from android import activity
-            activity.unbind(on_activity_result=self._on_activity_result)
-        except Exception:
-            pass
-        if resultCode != -1 or intent is None:
-            return
-        try:
-            uri = intent.getData()
-            if uri is None:
-                return
-            name = self._query_name(uri) or 'file'
-            data = self._read_uri(uri)
-            cb = self._pending_cb
+            self._log('=== on_activity_result === req=%s res=%s intent=%s' % (
+                requestCode, resultCode, intent is not None))
+            uri_str = None
+            if intent is not None:
+                try:
+                    uri = intent.getData()
+                    if uri is None:
+                        clip = intent.getClipData()
+                        if clip is not None and clip.getItemCount() > 0:
+                            uri = clip.getItemAt(0).getUri()
+                    if uri is not None:
+                        uri_str = str(uri.toString())
+                except Exception as e:
+                    self._log('extract uri error: %r' % e)
+            self._log('uri_str=%s' % uri_str)
+
+            pending_cb = getattr(self, '_pending_cb', None)
             self._pending_cb = None
+            self._pending_request = None
+
+            try:
+                from android import activity
+                activity.unbind(on_activity_result=self._on_activity_result)
+            except Exception:
+                pass
+
+            if requestCode not in (REQ_PICK_FILE, REQ_PICK_IMAGE):
+                self._log('unknown requestCode, ignore')
+                return
+
+            if uri_str is None:
+                self._log('no uri (user canceled?)')
+                Clock.schedule_once(lambda dt: toast('未选择文件'), 0)
+                return
+
+            Clock.schedule_once(
+                lambda dt: self._do_pick_uri(pending_cb, uri_str), 0)
+        except Exception as e:
+            import traceback as tb
+            self._log('on_activity_result ERROR:\n' + tb.format_exc())
+
+    def _do_pick_uri(self, cb, uri_str):
+        """在 Kivy 主线程读取 uri 内容并触发导入。"""
+        try:
+            self._log('_do_pick_uri START uri=%s' % uri_str)
+            Uri = autoclass('android.net.Uri')
+            uri = Uri.parse(uri_str)
+            name = self._query_name(uri) or 'novel.txt'
+            self._log('_do_pick_uri name=%s' % name)
+            data = self._read_uri(uri)
+            self._log('_do_pick_uri read %d bytes' % len(data))
             if cb:
                 cb(name, data)
+                self._log('_do_pick_uri cb OK')
         except Exception as e:
+            import traceback as tb
+            self._log('_do_pick_uri ERROR:\n' + tb.format_exc())
             toast('读取文件失败: %s' % e)
 
     def _query_name(self, uri):
         try:
-            OpenableColumns = autoclass('android.provider.OpenableColumns')
             resolver = mActivity.getContentResolver()
             cur = resolver.query(uri, None, None, None, None)
             if cur is None:
+                self._log('query returned None cursor')
                 return None
-            idx = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            name = None
-            if idx >= 0 and cur.moveToFirst():
-                name = cur.getString(idx)
-            cur.close()
-            return name
-        except Exception:
+            try:
+                idx = cur.getColumnIndex('_display_name')
+                if idx >= 0 and cur.moveToFirst():
+                    n = cur.getString(idx)
+                    self._log('query name = %s' % n)
+                    return n
+                else:
+                    self._log('query: no _display_name column')
+                    return None
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    pass
+        except Exception as e:
+            self._log('query_name error: %r' % e)
             return None
 
     def _read_uri(self, uri):
@@ -1204,11 +1234,13 @@ class NovelReaderApp(App):
         BAOS = autoclass('java.io.ByteArrayOutputStream')
         baos = BAOS()
         buf = jarray('b')(8192)
+        total = 0
         while True:
             n = stream.read(buf, 0, 8192)
             if n is None or n <= 0:
                 break
             baos.write(buf, 0, int(n))
+            total += int(n)
         stream.close()
         arr = baos.toByteArray()
         try:
@@ -1247,69 +1279,77 @@ class NovelReaderApp(App):
         except Exception as e:
             toast('无法打开图片选择器: %s' % e)
 
-    # ---------- 导入 txt ----------
     def _on_pick_txt(self, filename, data):
+        self._log('_on_pick_txt name=%s size=%d' % (filename, len(data)))
         self._import_book(data, filename)
 
     def _import_book(self, data, filename):
-        text = decode_bytes(data)
-        if not text.strip():
-            toast('文件内容为空')
-            return
-        title = os.path.splitext(filename)[0] or '未命名'
-        chapters = parse_chapters(text)
-        bid = hashlib.md5((title + str(len(text))).encode('utf-8')).hexdigest()[:12]
-        rel = 'books/%s.txt' % bid
-        abs_path = os.path.join(self.user_data_dir, rel)
-        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-        with open(abs_path, 'w', encoding='utf-8') as f:
-            f.write(text)
+        try:
+            self._log('_import_book START name=%s size=%d' % (filename, len(data)))
+            text = decode_bytes(data)
+            if not text.strip():
+                self._log('_import_book: text is empty')
+                toast('文件内容为空')
+                return
+            title = os.path.splitext(filename)[0] or '未命名'
+            chapters = parse_chapters(text)
+            self._log('_import_book: title=%s chapters=%d' % (title, len(chapters)))
+            bid = hashlib.md5((title + str(len(text))).encode('utf-8')).hexdigest()[:12]
+            rel = 'books/%s.txt' % bid
+            abs_path = os.path.join(self.user_data_dir, rel)
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            with open(abs_path, 'w', encoding='utf-8') as f:
+                f.write(text)
+            self._log('_import_book: saved to %s' % abs_path)
 
-        book = Book({
-            'id': bid, 'title': title, 'filename': rel,
-            'chapters': chapters,
-            'progress': {'chapter': 0, 'scroll': 1.0},
-            'theme': 'sepia', 'font_size': 18,
-            'line_spacing': 1.2, 'bg_image': '',
-        })
-        self.library = [b for b in self.library if b.id != bid]
-        self.library.insert(0, book)
-        self.save_library()
-        self.library_screen.refresh()
-        toast('导入成功：《%s》，共 %d 章' % (title, len(chapters)))
+            book = Book({
+                'id': bid, 'title': title, 'filename': rel,
+                'chapters': chapters,
+                'progress': {'chapter': 0, 'scroll': 1.0},
+                'theme': 'sepia', 'font_size': 18,
+                'line_spacing': 1.2, 'bg_image': '',
+            })
+            self.library = [b for b in self.library if b.id != bid]
+            self.library.insert(0, book)
+            self.save_library()
+            self.library_screen.refresh()
+            self._log('_import_book: DONE, library size=%d' % len(self.library))
+            toast('导入成功：《%s》共 %d 章' % (title, len(chapters)))
+        except Exception as e:
+            import traceback as tb
+            self._log('_import_book ERROR:\n' + tb.format_exc())
+            toast('导入失败: %s' % e)
 
-    # ---------- 导入图片 ----------
     def _on_pick_image(self, filename, data):
+        self._log('_on_pick_image name=%s size=%d' % (filename, len(data)))
         self._import_bg_image(data, filename)
 
     def _import_bg_image(self, data, filename):
-        if not self.reader_screen.book:
-            toast('请先打开一本书再设置图片背景')
-            return
-        ext = (os.path.splitext(filename)[1] or '.jpg').lower()
-        if ext not in ('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp'):
-            ext = '.jpg'
-        rel = 'images/%s_bg%s' % (self.reader_screen.book.id, ext)
-        abs_path = os.path.join(self.user_data_dir, rel)
-        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
         try:
+            if not self.reader_screen.book:
+                toast('请先打开一本书再设置图片背景')
+                return
+            ext = (os.path.splitext(filename)[1] or '.jpg').lower()
+            if ext not in ('.jpg', '.jpeg', '.png', '.bmp', '.gif', '.webp'):
+                ext = '.jpg'
+            rel = 'images/%s_bg%s' % (self.reader_screen.book.id, ext)
+            abs_path = os.path.join(self.user_data_dir, rel)
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
             with open(abs_path, 'wb') as f:
                 f.write(data)
+            old = self.reader_screen.book.bg_image
+            if old and old != rel:
+                try:
+                    op = os.path.join(self.user_data_dir, old)
+                    if os.path.exists(op):
+                        os.remove(op)
+                except Exception:
+                    pass
+            self.reader_screen.set_bg_image(rel)
+            toast('背景图片已应用')
         except Exception as e:
-            toast('保存图片失败: %s' % e)
-            return
-
-        old = self.reader_screen.book.bg_image
-        if old and old != rel:
-            try:
-                op = os.path.join(self.user_data_dir, old)
-                if os.path.exists(op):
-                    os.remove(op)
-            except Exception:
-                pass
-
-        self.reader_screen.set_bg_image(rel)
-        toast('背景图片已应用')
+            self._log('_import_bg_image ERROR: %r' % e)
+            toast('设置背景失败: %s' % e)
 
 
 # ============================================================
