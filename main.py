@@ -25,7 +25,6 @@ from kivy.uix.button import Button
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.popup import Popup
 from kivy.uix.slider import Slider
-from kivy.uix.textinput import TextInput
 from kivy.graphics import Color, Rectangle
 from kivy.utils import platform, get_color_from_hex
 
@@ -454,21 +453,24 @@ class LibraryScreen(Screen):
                 content = f.read()
         except Exception as e:
             content = '（无法读取日志: %s）' % e
+        
+        # 过滤掉所有可能导致 Kivy 渲染崩溃的异常字符
+        content = re.sub(r'[^\x20-\x7E\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\n\r\t]', '', content)
+        
         if not content.strip():
             content = '（日志为空）'
         
-        # 只显示最后 3000 个字符，防止渲染压力过大
-        if len(content) > 3000:
-            content = '...(前文省略)...\n' + content[-3000:]
+        # 只显示最后 2000 个字符，防止渲染压力过大
+        if len(content) > 2000:
+            content = '...(前文省略)...\n' + content[-2000:]
 
         popup = Popup(title='调试日志', title_font=FONT_NAME, size_hint=(0.95, 0.85))
         box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
         sv = ScrollView()
         
-        # 绝对安全的使用 Label 展示日志，防止 TextInput 引发输入法崩溃
-        lbl = L(text=content, halign='left', valign='top', size_hint_y=None, font_size=sp(12))
-        lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
+        lbl = L(text=content, halign='left', valign='top', size_hint_y=None, font_size=sp(11), color=(0,0,0,1))
         lbl.text_size = (Window.width * 0.85, None)
+        lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
         
         sv.add_widget(lbl)
         box.add_widget(sv)
@@ -1235,37 +1237,23 @@ class NovelReaderApp(App):
             return None
 
     def _read_uri(self, uri):
-        # 修复 jnius.jarray 不存在的问题，改用 autoclass('[B') 创建 Java byte[]
+        # 终极解决方案：使用 ParcelFileDescriptor.detachFd() 获取纯正的 Linux 文件描述符，然后用 Python os.fdopen 读取
+        self._log('_read_uri using ParcelFileDescriptor method')
         resolver = mActivity.getContentResolver()
-        stream = resolver.openInputStream(uri)
-        if stream is None:
-            raise Exception('openInputStream 返回 None')
-            
-        BAOS = autoclass('java.io.ByteArrayOutputStream')
-        baos = BAOS()
+        pfd = resolver.openFileDescriptor(uri, "r")
+        if not pfd:
+            raise Exception('openFileDescriptor 返回 None，可能是无权限打开此文件')
         
-        # 动态获取 Java 的 byte 数组类
-        ByteArray = autoclass('[B')
-        buf = ByteArray(8192)
-        
-        total = 0
-        while True:
-            n = stream.read(buf, 0, 8192)
-            if n is None or n <= 0:
-                break
-            baos.write(buf, 0, int(n))
-            total += int(n)
-            if total > 50 * 1024 * 1024: # 50MB 安全限制
-                break
-                
-        stream.close()
-        arr = baos.toByteArray()
-        
-        # 安全转换到 Python bytes
         try:
-            return bytes(arr)
-        except Exception:
-            return bytes(bytearray([int(x) & 0xFF for x in arr]))
+            fd = pfd.detachFd()
+            pfd.close()
+            with os.fdopen(fd, 'rb') as f:
+                data = f.read()
+            self._log('_read_uri read %d bytes successfully' % len(data))
+            return data
+        except Exception as e:
+            self._log('detachFd method ERROR: %r' % e)
+            raise e
 
     def _pick_desktop_txt(self):
         try:
