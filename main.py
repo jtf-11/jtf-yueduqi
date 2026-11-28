@@ -112,7 +112,7 @@ DARK_THEMES = {'dark', 'navy'}
 
 
 # ============================================================
-# Toast（修复为自动换行，防止截断）
+# Toast
 # ============================================================
 _toast = None
 def toast(msg, duration=3.0):
@@ -456,14 +456,22 @@ class LibraryScreen(Screen):
             content = '（无法读取日志: %s）' % e
         if not content.strip():
             content = '（日志为空）'
+        
+        # 只显示最后 3000 个字符，防止渲染压力过大
+        if len(content) > 3000:
+            content = '...(前文省略)...\n' + content[-3000:]
 
         popup = Popup(title='调试日志', title_font=FONT_NAME, size_hint=(0.95, 0.85))
         box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
+        sv = ScrollView()
         
-        # 使用 TextInput，完美支持滚动，而且绝不会死循环
-        ti = TextInput(text=content, readonly=True, font_name=FONT_NAME, font_size=sp(12))
-        box.add_widget(ti)
+        # 绝对安全的使用 Label 展示日志，防止 TextInput 引发输入法崩溃
+        lbl = L(text=content, halign='left', valign='top', size_hint_y=None, font_size=sp(12))
+        lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
+        lbl.text_size = (Window.width * 0.85, None)
         
+        sv.add_widget(lbl)
+        box.add_widget(sv)
         box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
                          on_release=lambda *a: popup.dismiss()))
         popup.content = box
@@ -610,7 +618,6 @@ class ReaderScreen(Screen):
         self.book = book
         path = os.path.join(self.app.user_data_dir, book.filename)
         try:
-            # 改为二进制读取后解码，更为安全
             with open(path, 'rb') as f:
                 data = f.read()
             self.book_text = decode_bytes(data)
@@ -1228,12 +1235,19 @@ class NovelReaderApp(App):
             return None
 
     def _read_uri(self, uri):
-        from jnius import jarray
+        # 修复 jnius.jarray 不存在的问题，改用 autoclass('[B') 创建 Java byte[]
         resolver = mActivity.getContentResolver()
         stream = resolver.openInputStream(uri)
+        if stream is None:
+            raise Exception('openInputStream 返回 None')
+            
         BAOS = autoclass('java.io.ByteArrayOutputStream')
         baos = BAOS()
-        buf = jarray('b')(8192)
+        
+        # 动态获取 Java 的 byte 数组类
+        ByteArray = autoclass('[B')
+        buf = ByteArray(8192)
+        
         total = 0
         while True:
             n = stream.read(buf, 0, 8192)
@@ -1241,12 +1255,17 @@ class NovelReaderApp(App):
                 break
             baos.write(buf, 0, int(n))
             total += int(n)
+            if total > 50 * 1024 * 1024: # 50MB 安全限制
+                break
+                
         stream.close()
         arr = baos.toByteArray()
+        
+        # 安全转换到 Python bytes
         try:
             return bytes(arr)
         except Exception:
-            return bytes(bytearray(int(x) & 0xFF for x in arr))
+            return bytes(bytearray([int(x) & 0xFF for x in arr]))
 
     def _pick_desktop_txt(self):
         try:
@@ -1287,7 +1306,6 @@ class NovelReaderApp(App):
         try:
             self._log('_import_book START name=%s size=%d' % (filename, len(data)))
             
-            # 直接保存原始字节，确保绝不损坏内容，避免编码转换错误
             bid = hashlib.md5(data).hexdigest()[:12]
             rel = 'books/%s.txt' % bid
             abs_path = os.path.join(self.user_data_dir, rel)
@@ -1298,7 +1316,6 @@ class NovelReaderApp(App):
                 
             self._log('_import_book: saved to %s' % abs_path)
 
-            # 解析目录需要解码
             text = decode_bytes(data)
             if not text.strip():
                 self._log('_import_book: text is empty')
@@ -1327,11 +1344,15 @@ class NovelReaderApp(App):
             err_str = tb.format_exc()
             self._log('_import_book ERROR:\n' + err_str)
             
-            # 弹出详细错误，绝不漏掉信息
+            # 弹出详细错误
             popup = Popup(title='导入失败', title_font=FONT_NAME, size_hint=(0.95, 0.7))
             box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
-            ti = TextInput(text=err_str, readonly=True, font_name=FONT_NAME, font_size=sp(12))
-            box.add_widget(ti)
+            lbl = L(text=err_str, halign='left', valign='top', size_hint_y=None, font_size=sp(12))
+            lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
+            lbl.text_size = (Window.width * 0.85, None)
+            sv = ScrollView()
+            sv.add_widget(lbl)
+            box.add_widget(sv)
             box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
                              on_release=lambda *a: popup.dismiss()))
             popup.content = box
