@@ -25,6 +25,7 @@ from kivy.uix.button import Button
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.popup import Popup
 from kivy.uix.slider import Slider
+from kivy.uix.textinput import TextInput
 from kivy.graphics import Color, Rectangle
 from kivy.utils import platform, get_color_from_hex
 
@@ -111,10 +112,10 @@ DARK_THEMES = {'dark', 'navy'}
 
 
 # ============================================================
-# Toast
+# Toast（修复为自动换行，防止截断）
 # ============================================================
 _toast = None
-def toast(msg, duration=1.8):
+def toast(msg, duration=3.0):
     global _toast
     try:
         if _toast:
@@ -122,9 +123,13 @@ def toast(msg, duration=1.8):
     except Exception:
         pass
     try:
+        lbl = L(text=msg, halign='center', valign='middle')
+        lbl.text_size = (Window.width * 0.8, None)
+        lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
+        
         pop = Popup(title='', separator_height=0, title_font=FONT_NAME,
-                    content=L(text=msg, halign='center'),
-                    size_hint=(0.8, 0.18), auto_dismiss=True)
+                    content=lbl,
+                    size_hint=(0.85, None), height=dp(100), auto_dismiss=True)
         _toast = pop
         pop.open()
         Clock.schedule_once(lambda dt: pop.dismiss(), duration)
@@ -451,22 +456,15 @@ class LibraryScreen(Screen):
             content = '（无法读取日志: %s）' % e
         if not content.strip():
             content = '（日志为空）'
-        # 只显示最后 6000 字符，防止卡
-        if len(content) > 6000:
-            content = '...(前面省略)...\n' + content[-6000:]
 
-        popup = Popup(title='调试日志（可截图发给我）',
-                      title_font=FONT_NAME, size_hint=(0.96, 0.9))
+        popup = Popup(title='调试日志', title_font=FONT_NAME, size_hint=(0.95, 0.85))
         box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
-        sv = ScrollView()
-        lbl = L(text=content, halign='left', valign='top',
-                size_hint_y=None, font_size=sp(11),
-                color=(0.1, 0.1, 0.1, 1))
-        lbl.bind(width=lambda *a: setattr(lbl, 'text_size', (lbl.width, None)),
-                 texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
-        sv.add_widget(lbl)
-        box.add_widget(sv)
-        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(42),
+        
+        # 使用 TextInput，完美支持滚动，而且绝不会死循环
+        ti = TextInput(text=content, readonly=True, font_name=FONT_NAME, font_size=sp(12))
+        box.add_widget(ti)
+        
+        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
                          on_release=lambda *a: popup.dismiss()))
         popup.content = box
         popup.open()
@@ -612,8 +610,10 @@ class ReaderScreen(Screen):
         self.book = book
         path = os.path.join(self.app.user_data_dir, book.filename)
         try:
-            with open(path, 'r', encoding='utf-8', errors='ignore') as f:
-                self.book_text = f.read()
+            # 改为二进制读取后解码，更为安全
+            with open(path, 'rb') as f:
+                data = f.read()
+            self.book_text = decode_bytes(data)
         except Exception as e:
             toast('读取失败: %s' % e)
             self.book_text = ''
@@ -991,8 +991,12 @@ class NovelReaderApp(App):
         self.library_path = os.path.join(self.user_data_dir, 'library.json')
         self.books_dir = os.path.join(self.user_data_dir, 'books')
         self.images_dir = os.path.join(self.user_data_dir, 'images')
-        os.makedirs(self.books_dir, exist_ok=True)
-        os.makedirs(self.images_dir, exist_ok=True)
+        
+        try:
+            os.makedirs(self.books_dir, exist_ok=True)
+            os.makedirs(self.images_dir, exist_ok=True)
+        except Exception as e:
+            print('mkdir error:', e)
 
         self._debug_log_path = os.path.join(self.user_data_dir, 'debug.log')
         try:
@@ -1053,7 +1057,6 @@ class NovelReaderApp(App):
         except Exception as e:
             print('save library error:', e)
 
-    # ---------- 删除书籍 ----------
     def delete_book(self, book):
         rs = self.reader_screen
         if rs.book is not None and rs.book.id == book.id:
@@ -1103,7 +1106,6 @@ class NovelReaderApp(App):
         self.library_screen.refresh()
         toast('已删除《%s》' % book.title)
 
-    # ---------- 文件选择（含详细日志） ----------
     def pick_file(self):
         self._log('pick_file clicked')
         if IS_ANDROID:
@@ -1141,7 +1143,6 @@ class NovelReaderApp(App):
             toast('打开文件选择器失败: %s' % e)
 
     def _on_activity_result(self, requestCode, resultCode, intent):
-        """回调中立即取 uri 字符串（intent 可能返回后失效），然后调度到 Kivy 线程。"""
         try:
             self._log('=== on_activity_result === req=%s res=%s intent=%s' % (
                 requestCode, resultCode, intent is not None))
@@ -1185,7 +1186,6 @@ class NovelReaderApp(App):
             self._log('on_activity_result ERROR:\n' + tb.format_exc())
 
     def _do_pick_uri(self, cb, uri_str):
-        """在 Kivy 主线程读取 uri 内容并触发导入。"""
         try:
             self._log('_do_pick_uri START uri=%s' % uri_str)
             Uri = autoclass('android.net.Uri')
@@ -1286,21 +1286,28 @@ class NovelReaderApp(App):
     def _import_book(self, data, filename):
         try:
             self._log('_import_book START name=%s size=%d' % (filename, len(data)))
+            
+            # 直接保存原始字节，确保绝不损坏内容，避免编码转换错误
+            bid = hashlib.md5(data).hexdigest()[:12]
+            rel = 'books/%s.txt' % bid
+            abs_path = os.path.join(self.user_data_dir, rel)
+            
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            with open(abs_path, 'wb') as f:
+                f.write(data)
+                
+            self._log('_import_book: saved to %s' % abs_path)
+
+            # 解析目录需要解码
             text = decode_bytes(data)
             if not text.strip():
                 self._log('_import_book: text is empty')
                 toast('文件内容为空')
                 return
+                
             title = os.path.splitext(filename)[0] or '未命名'
             chapters = parse_chapters(text)
             self._log('_import_book: title=%s chapters=%d' % (title, len(chapters)))
-            bid = hashlib.md5((title + str(len(text))).encode('utf-8')).hexdigest()[:12]
-            rel = 'books/%s.txt' % bid
-            abs_path = os.path.join(self.user_data_dir, rel)
-            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-            with open(abs_path, 'w', encoding='utf-8') as f:
-                f.write(text)
-            self._log('_import_book: saved to %s' % abs_path)
 
             book = Book({
                 'id': bid, 'title': title, 'filename': rel,
@@ -1317,8 +1324,18 @@ class NovelReaderApp(App):
             toast('导入成功：《%s》共 %d 章' % (title, len(chapters)))
         except Exception as e:
             import traceback as tb
-            self._log('_import_book ERROR:\n' + tb.format_exc())
-            toast('导入失败: %s' % e)
+            err_str = tb.format_exc()
+            self._log('_import_book ERROR:\n' + err_str)
+            
+            # 弹出详细错误，绝不漏掉信息
+            popup = Popup(title='导入失败', title_font=FONT_NAME, size_hint=(0.95, 0.7))
+            box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
+            ti = TextInput(text=err_str, readonly=True, font_name=FONT_NAME, font_size=sp(12))
+            box.add_widget(ti)
+            box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
+                             on_release=lambda *a: popup.dismiss()))
+            popup.content = box
+            popup.open()
 
     def _on_pick_image(self, filename, data):
         self._log('_on_pick_image name=%s size=%d' % (filename, len(data)))
