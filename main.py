@@ -128,7 +128,7 @@ def toast(msg, duration=3.0):
         
         pop = Popup(title='', separator_height=0, title_font=FONT_NAME,
                     content=lbl,
-                    size_hint=(0.85, None), height=dp(100), auto_dismiss=True)
+                    size_hint=(0.85, None), height=dp(120), auto_dismiss=True)
         _toast = pop
         pop.open()
         Clock.schedule_once(lambda dt: pop.dismiss(), duration)
@@ -253,9 +253,10 @@ class TTSEngine:
         self._init_l = None
         self._utt_l = None
         self.on_utterance_done = None
+        self.error_msg = ""
 
     def init(self):
-        if not self.available or self._tts is not None:
+        if not self.available:
             return
         try:
             TextToSpeech = autoclass('android.speech.tts.TextToSpeech')
@@ -266,21 +267,35 @@ class TTSEngine:
             self._tts.setOnUtteranceProgressListener(
                 cast(UttListener, self._utt_l))
         except Exception as e:
-            print('TTS init error:', e)
             self.available = False
+            self.error_msg = "TTS初始化异常: %s" % e
+            print('TTS init error:', e)
 
     def _on_init(self, status):
         def _do(dt):
             if status != 0:
                 self.available = False
+                self.error_msg = "初始化失败(代码: %d)" % status
                 return
             try:
                 Locale = autoclass('java.util.Locale')
-                self._tts.setLanguage(Locale.CHINA)
+                # 尝试多种中文标识，解决 vivo/小米 找不到语音包的问题
+                r1 = self._tts.setLanguage(Locale.SIMPLIFIED_CHINESE)
+                if r1 < 0:
+                    r2 = self._tts.setLanguage(Locale.CHINA)
+                    if r2 < 0:
+                        self._tts.setLanguage(Locale.CHINESE)
+                
+                if self._tts.isLanguageAvailable(Locale.SIMPLIFIED_CHINESE) < 0:
+                    self.available = False
+                    self.error_msg = "手机缺少中文语音包，请去系统设置下载"
+                    return
+
                 self._tts.setSpeechRate(1.0)
                 self._tts.setPitch(1.0)
                 self.ready = True
             except Exception as e:
+                self.error_msg = "设置语言异常: %s" % e
                 print('TTS setLanguage error:', e)
         Clock.schedule_once(_do, 0)
 
@@ -316,15 +331,14 @@ class TTSEngine:
 
 
 # ============================================================
-# 段落 Label（去掉了底层的背景绘制，大幅提升滚动流畅度）
+# 段落 Label
 # ============================================================
 class ParagraphLabel(ButtonBehavior, Label):
     index = NumericProperty(-1)
     selected = BooleanProperty(False)
     
-    # 使用颜色变化来高亮，而不画矩形
     normal_color = ListProperty([0, 0, 0, 1])
-    highlight_color = ListProperty([0.85, 0.2, 0.2, 1]) # 红色高亮
+    highlight_color = ListProperty([0.85, 0.2, 0.2, 1])
 
     def __init__(self, **kw):
         kw.setdefault('font_name', FONT_NAME)
@@ -571,7 +585,6 @@ class ReaderScreen(Screen):
         self.top_bar.add_widget(self.btn_catalog)
         root.add_widget(self.top_bar)
 
-        # 优化滚动灵敏度，防止过重
         self.sv = ScrollView(do_scroll_x=False, scroll_timeout=100, scroll_distance=dp(15), smooth_scroll_end=10)
         self.sv.bind(scroll_y=self._on_scroll)
         self.content = GridLayout(cols=1, spacing=dp(10),
@@ -916,24 +929,51 @@ class ReaderScreen(Screen):
                          on_release=lambda *a: popup.dismiss()))
         popup.open()
 
+    def open_tts_settings(self):
+        try:
+            Intent = autoclass('android.content.Intent')
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            # 跳转系统 TTS 设置界面的 Action
+            intent = Intent('com.android.settings.TTS_SETTINGS')
+            PythonActivity.mActivity.startActivity(intent)
+            toast('正在跳转系统语音设置...', 2.0)
+        except Exception as e:
+            toast('无法打开系统设置，请手动去手机设置中寻找', 3.0)
+
     def toggle_tts(self):
         if self.reading:
             self.stop_tts()
             return
         
-        # 如果之前因为某些原因判定不可用，再试一次
+        # 如果 TTS 不可用，弹出真正的错误原因，并引导设置
         if not self.tts.available:
-            self.tts.init()
+            self.tts.init() # 再试一次
             if not self.tts.available:
-                toast('未找到手机语音引擎，请去手机设置开启文字转语音(TTS)')
+                msg = getattr(self.tts, 'error_msg', '')
+                if not msg:
+                    msg = "手机 TTS 服务未开启"
+                popup = Popup(title='语音功能不可用', title_font=FONT_NAME, size_hint=(0.85, 0.35))
+                box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(10))
+                lbl = L(text="原因: %s\n\n请去手机系统设置中，确保已安装并启用了中文语音包（如 iQOO 系统自带的 aiservicetts）。" % msg, halign='center')
+                lbl.text_size = (Window.width * 0.7, None)
+                box.add_widget(lbl)
+                btn_layout = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+                btn_layout.add_widget(B(text='去系统设置', background_color=(0.3, 0.65, 0.9, 1), on_release=lambda *a: (popup.dismiss(), self.open_tts_settings())))
+                btn_layout.add_widget(B(text='关闭', on_release=lambda *a: popup.dismiss()))
+                box.add_widget(btn_layout)
+                popup.content = box
+                popup.open()
                 return
                 
         if not self.tts.ready:
-            toast('语音引擎初始化中，请稍候…')
+            toast('引擎正在初始化，请稍等1秒再点', 2.0)
+            self.tts.init()
             return
+
         if not self.para_texts:
             toast('当前章节没有可朗读内容')
             return
+            
         self.reading = True
         self.btn_read.text = '停止'
         self.btn_read.background_color = (0.85, 0.2, 0.2, 1)
@@ -963,7 +1003,7 @@ class ReaderScreen(Screen):
         ok = self.tts.speak(self.para_texts[self.tts_para], 'p%d' % self.tts_para)
         if not ok:
             self.stop_tts()
-            toast('朗读失败，请检查系统 TTS 引擎')
+            toast('朗读失败，语音引擎拒绝服务')
 
     def _on_tts_done(self, uid):
         if not self.reading:
