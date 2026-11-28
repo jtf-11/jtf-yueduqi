@@ -13,51 +13,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Build with buildozer-action
+        uses: ArtemSBulgakov/buildozer-action@v1
+        id: buildozer
         with:
-          python-version: '3.10'
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Install system dependencies
-        run: |
-          set -e
-          sudo apt-get update
-          sudo add-apt-repository universe -y || true
-          sudo apt-get update
-          sudo apt-get install -y libtinfo5 \
-            || sudo apt-get install -y libtinfo6 \
-            || echo "libtinfo skip"
-          sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk \
-            autoconf libtool pkg-config zlib1g-dev \
-            libncurses5-dev libncursesw5-dev cmake \
-            libffi-dev libssl-dev build-essential ccache libltdl-dev
-
-      - name: Install buildozer & cython
-        run: |
-          set -e
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install buildozer cython==0.29.36
-
-     
-
-      - name: Build APK
-        run: |
-          set -e
-          export ANDROID_HOME=$HOME/.buildozer/android/platform/android-sdk
-          export ANDROID_SDK_ROOT=$ANDROID_HOME
-          export JAVA_HOME=$JAVA_HOME_17_X64
-          buildozer -v android debug
+          command: buildozer android debug
+          buildozer_version: stable
 
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: novel-reader-apk
-          path: bin/*.apk
+          path: ${{ steps.buildozer.outputs.filename }}
           retention-days: 30
+
+      - name: Upload build log (only on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            bin/buildozer-build.log
+            .buildozer/android/platform/build-*/build.log
+          if-no-files-found: ignore
+          retention-days: 7
