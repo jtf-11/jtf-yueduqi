@@ -30,7 +30,7 @@ jobs:
           set -e
           sudo apt-get update
           sudo apt-get install -y \
-            git zip unzip openjdk-17-jdk \
+            git zip unzip openjdk-17-jdk wget \
             autoconf libtool pkg-config zlib1g-dev \
             libncurses5-dev libncursesw5-dev cmake \
             libffi-dev libssl-dev build-essential ccache libltdl-dev
@@ -41,15 +41,36 @@ jobs:
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install buildozer==1.5.0 cython==0.29.36
 
+      # ========= 关键步骤：预先下载 NDK r25b =========
+      - name: Pre-download NDK r25b (bypass buildozer download bug)
+        run: |
+          set -e
+          PLATFORM_DIR=$HOME/.buildozer/android/platform
+          NDK_DIR=$PLATFORM_DIR/android-ndk-r25b
+          if [ -d "$NDK_DIR" ] && [ -f "$NDK_DIR/source.properties" ]; then
+            echo "✓ NDK r25b already cached, skipping download"
+            exit 0
+          fi
+          mkdir -p $PLATFORM_DIR
+          cd $PLATFORM_DIR
+          echo "Downloading NDK r25b..."
+          wget -q https://dl.google.com/android/repository/android-ndk-r25b-linux.zip -O ndk.zip
+          echo "Extracting..."
+          unzip -q ndk.zip
+          rm -f ndk.zip
+          echo "=== NDK dir contents ==="
+          ls -la $PLATFORM_DIR/
+          test -d $NDK_DIR && echo "✓ NDK r25b ready at $NDK_DIR"
+
       - name: Cache buildozer
         uses: actions/cache@v4
         with:
           path: |
             ~/.buildozer
             .buildozer
-          key: buildozer-v4-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
+          key: buildozer-v5-${{ runner.os }}-${{ hashFiles('buildozer.spec') }}
           restore-keys: |
-            buildozer-v4-${{ runner.os }}-
+            buildozer-v5-${{ runner.os }}-
 
       - name: Build APK
         run: |
@@ -62,10 +83,9 @@ jobs:
           buildozer -v android debug
           echo "===== 构建完成 ====="
 
-      - name: Show built APK files
+      - name: Show bin dir
         if: always()
-        run: |
-          ls -la bin/ 2>/dev/null || echo "no bin dir"
+        run: ls -la bin/ 2>/dev/null || echo "no bin dir"
 
       - name: Collect build log
         if: always()
