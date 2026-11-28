@@ -15,7 +15,7 @@ from kivy.core.text import LabelBase
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
-from kivy.properties import NumericProperty, BooleanProperty
+from kivy.properties import NumericProperty, BooleanProperty, ListProperty
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
@@ -316,11 +316,15 @@ class TTSEngine:
 
 
 # ============================================================
-# 段落 Label
+# 段落 Label（去掉了底层的背景绘制，大幅提升滚动流畅度）
 # ============================================================
 class ParagraphLabel(ButtonBehavior, Label):
     index = NumericProperty(-1)
     selected = BooleanProperty(False)
+    
+    # 使用颜色变化来高亮，而不画矩形
+    normal_color = ListProperty([0, 0, 0, 1])
+    highlight_color = ListProperty([0.85, 0.2, 0.2, 1]) # 红色高亮
 
     def __init__(self, **kw):
         kw.setdefault('font_name', FONT_NAME)
@@ -330,18 +334,11 @@ class ParagraphLabel(ButtonBehavior, Label):
         kw.setdefault('size_hint_y', None)
         kw.setdefault('line_height', 1.2)
         super().__init__(**kw)
-        with self.canvas.before:
-            self._hl_color = Color(0.25, 0.55, 0.85, 0.0)
-            self._hl_rect = Rectangle(pos=self.pos, size=self.size)
-        self.bind(pos=self._sync, size=self._sync,
-                  width=self._sync_text_size,
+        
+        self.bind(width=self._sync_text_size,
                   texture_size=self._sync_height,
                   selected=self._sync_hl)
         self._sync_text_size()
-
-    def _sync(self, *a):
-        self._hl_rect.pos = self.pos
-        self._hl_rect.size = self.size
 
     def _sync_text_size(self, *a):
         if self.width > 0:
@@ -351,7 +348,10 @@ class ParagraphLabel(ButtonBehavior, Label):
         self.height = max(self.texture_size[1], dp(22))
 
     def _sync_hl(self, *a):
-        self._hl_color.rgba = (0.25, 0.55, 0.85, 0.28) if self.selected else (0, 0, 0, 0)
+        if self.selected:
+            self.color = self.highlight_color
+        else:
+            self.color = self.normal_color
 
 
 # ============================================================
@@ -434,7 +434,7 @@ class LibraryScreen(Screen):
                          on_release=lambda *a: self.app.pick_file()))
         root.add_widget(top)
 
-        self.sv = ScrollView()
+        self.sv = ScrollView(scroll_timeout=100, scroll_distance=dp(20))
         self.list_box = GridLayout(cols=1, spacing=dp(2), size_hint_y=None,
                                    padding=(0, dp(4)))
         self.list_box.bind(minimum_height=self.list_box.setter('height'))
@@ -454,13 +454,9 @@ class LibraryScreen(Screen):
         except Exception as e:
             content = '（无法读取日志: %s）' % e
         
-        # 过滤掉所有可能导致 Kivy 渲染崩溃的异常字符
         content = re.sub(r'[^\x20-\x7E\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\n\r\t]', '', content)
-        
         if not content.strip():
             content = '（日志为空）'
-        
-        # 只显示最后 2000 个字符，防止渲染压力过大
         if len(content) > 2000:
             content = '...(前文省略)...\n' + content[-2000:]
 
@@ -575,7 +571,8 @@ class ReaderScreen(Screen):
         self.top_bar.add_widget(self.btn_catalog)
         root.add_widget(self.top_bar)
 
-        self.sv = ScrollView(do_scroll_x=False)
+        # 优化滚动灵敏度，防止过重
+        self.sv = ScrollView(do_scroll_x=False, scroll_timeout=100, scroll_distance=dp(15), smooth_scroll_end=10)
         self.sv.bind(scroll_y=self._on_scroll)
         self.content = GridLayout(cols=1, spacing=dp(10),
                                   size_hint_y=None,
@@ -667,14 +664,16 @@ class ReaderScreen(Screen):
             return
         theme = THEME_MAP.get(self.book.theme, THEMES[0])
         fg = get_color_from_hex(theme['fg'])
+        
         for i, p in enumerate(self.para_texts):
             lbl = ParagraphLabel(
                 text=p,
                 font_size=sp(self.book.font_size),
                 line_height=self.book.line_spacing,
-                color=fg,
                 index=i,
             )
+            lbl.normal_color = fg
+            lbl.color = fg
             lbl.bind(on_release=self._on_para_click)
             self.content.add_widget(lbl)
             self.para_widgets.append(lbl)
@@ -702,6 +701,7 @@ class ReaderScreen(Screen):
         fg = get_color_from_hex(t['fg'])
         self._bg_color.rgba = bg
         for lbl in self.para_widgets:
+            lbl.normal_color = fg
             lbl.color = fg
         self.lbl_chapter.color = fg
         for b in (self.btn_back, self.btn_catalog):
@@ -920,9 +920,14 @@ class ReaderScreen(Screen):
         if self.reading:
             self.stop_tts()
             return
+        
+        # 如果之前因为某些原因判定不可用，再试一次
         if not self.tts.available:
-            toast('当前环境不支持朗读（请用 Android 运行）')
-            return
+            self.tts.init()
+            if not self.tts.available:
+                toast('未找到手机语音引擎，请去手机设置开启文字转语音(TTS)')
+                return
+                
         if not self.tts.ready:
             toast('语音引擎初始化中，请稍候…')
             return
@@ -1237,13 +1242,11 @@ class NovelReaderApp(App):
             return None
 
     def _read_uri(self, uri):
-        # 终极解决方案：使用 ParcelFileDescriptor.detachFd() 获取纯正的 Linux 文件描述符，然后用 Python os.fdopen 读取
         self._log('_read_uri using ParcelFileDescriptor method')
         resolver = mActivity.getContentResolver()
         pfd = resolver.openFileDescriptor(uri, "r")
         if not pfd:
             raise Exception('openFileDescriptor 返回 None，可能是无权限打开此文件')
-        
         try:
             fd = pfd.detachFd()
             pfd.close()
@@ -1332,7 +1335,6 @@ class NovelReaderApp(App):
             err_str = tb.format_exc()
             self._log('_import_book ERROR:\n' + err_str)
             
-            # 弹出详细错误
             popup = Popup(title='导入失败', title_font=FONT_NAME, size_hint=(0.95, 0.7))
             box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
             lbl = L(text=err_str, halign='left', valign='top', size_hint_y=None, font_size=sp(12))
