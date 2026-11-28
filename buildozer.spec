@@ -8,7 +8,7 @@ source.include_exts = py,png,jpg,jpeg,bmp,gif,webp,kv,atlas,ttf,otf,ttc,json,txt
 source.include_patterns = fonts/*
 
 version = 1.0.0
-requirements = python3,kivy==2.3.0,pyjnius,android,pillow
+requirements = python3,kivy==2.3.0,pyjnius,android
 
 orientation = portrait
 fullscreen = 0
