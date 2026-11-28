@@ -24,6 +24,7 @@ android.allow_backup = True
 android.enable_androidx = True
 
 p4a.bootstrap = sdl2
+p4a.branch = v2023.09.16
 
 [buildozer]
 log_level = 2
