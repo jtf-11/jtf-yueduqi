@@ -217,7 +217,7 @@ class Book:
 
 
 # ============================================================
-# 纯文本段落 Label（放弃一切触摸拦截，保证滚动丝滑）
+# 纯文本段落 Label
 # ============================================================
 class ParagraphLabel(Label):
     def __init__(self, **kw):
@@ -403,7 +403,7 @@ class LibraryScreen(Screen):
 
 
 # ============================================================
-# 阅读页（纯阅读，无 TTS，极速滑动）
+# 阅读页（纯阅读，极速滑动，无自动下一章）
 # ============================================================
 class ReaderScreen(Screen):
     def __init__(self, **kw):
@@ -416,7 +416,6 @@ class ReaderScreen(Screen):
         self.para_widgets = []
         self.current_chapter = 0
         self._restoring = False
-        self._auto_loading = False
         self._save_ev = None
         self._setting_save_ev = None
         
@@ -453,8 +452,14 @@ class ReaderScreen(Screen):
         self.top_bar.add_widget(self.btn_catalog)
         root.add_widget(self.top_bar)
 
-        # 使用最为平滑的默认滚动参数
-        self.sv = ScrollView(do_scroll_x=False, scroll_timeout=100, scroll_distance=dp(15))
+        # 极度优化触摸参数，防止滑动失灵
+        self.sv = ScrollView(
+            do_scroll_x=False,
+            scroll_timeout=40,       # 极短的判定时间，稍微一动就认为是滑动
+            scroll_distance=dp(8),    # 极小的判定距离
+            smooth_scroll_end=0,     # 关闭平滑滚动，完全跟手
+            bar_width=0              # 隐藏滚动条，防止手指误触滚动条导致滑动失效
+        )
         self.sv.bind(scroll_y=self._on_scroll)
         
         self.content = GridLayout(cols=1, spacing=dp(10),
@@ -464,7 +469,7 @@ class ReaderScreen(Screen):
         self.sv.add_widget(self.content)
         root.add_widget(self.sv)
 
-        # 底部栏：移除朗读，加入「目录」
+        # 底部栏
         self.bottom = BoxLayout(size_hint_y=None, height=dp(54),
                                 padding=(dp(4), dp(6)), spacing=dp(8))
         self.btn_prev = B(text='上一章', font_size=sp(14),
@@ -678,15 +683,8 @@ class ReaderScreen(Screen):
         if self._restoring or not self.book:
             return
             
-        # 滚动到底部自动加载下一章
-        if self.sv.scroll_y <= 0.01 and not getattr(self, '_auto_loading', False):
-            self._auto_loading = True
-            def auto_next(dt):
-                self._auto_loading = False
-                if self.current_chapter + 1 < len(self.chapters):
-                    self.load_chapter(self.current_chapter + 1, 1.0)
-            Clock.schedule_once(auto_next, 0.5)
-
+        # 自动加载下一章的功能已移除
+        # 只在滚动时保存进度
         if self._save_ev:
             self._save_ev.cancel()
         self._save_ev = Clock.schedule_once(lambda dt: self.save_progress(), 0.8)
