@@ -8,6 +8,14 @@ import json
 import time
 import hashlib
 import traceback
+from kivy.config import Config
+
+# 安卓渲染优化：强制使用 GPU 最优后端
+if platform := __import__('kivy.utils', fromlist=['platform']).platform:
+    if platform == 'android':
+        Config.set('graphics', 'multisamples', '0') # 关闭多重采样，极大降低 GPU 负担
+
+import traceback
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -16,6 +24,7 @@ from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
 from kivy.properties import NumericProperty, BooleanProperty, ListProperty
+from kivy.vector import Vector
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
@@ -114,7 +123,7 @@ DARK_THEMES = {'dark', 'navy'}
 # Toast
 # ============================================================
 _toast = None
-def toast(msg, duration=3.0):
+def toast(msg, duration=2.5):
     global _toast
     try:
         if _toast:
@@ -128,7 +137,7 @@ def toast(msg, duration=3.0):
         
         pop = Popup(title='', separator_height=0, title_font=FONT_NAME,
                     content=lbl,
-                    size_hint=(0.85, None), height=dp(120), auto_dismiss=True)
+                    size_hint=(0.85, None), height=dp(100), auto_dismiss=True)
         _toast = pop
         pop.open()
         Clock.schedule_once(lambda dt: pop.dismiss(), duration)
@@ -279,7 +288,6 @@ class TTSEngine:
                 return
             try:
                 Locale = autoclass('java.util.Locale')
-                # 尝试多种中文标识，解决 vivo/小米 找不到语音包的问题
                 r1 = self._tts.setLanguage(Locale.SIMPLIFIED_CHINESE)
                 if r1 < 0:
                     r2 = self._tts.setLanguage(Locale.CHINA)
@@ -331,7 +339,7 @@ class TTSEngine:
 
 
 # ============================================================
-# 段落 Label
+# 段落 Label（支持长按，性能更好）
 # ============================================================
 class ParagraphLabel(ButtonBehavior, Label):
     index = NumericProperty(-1)
@@ -349,10 +357,45 @@ class ParagraphLabel(ButtonBehavior, Label):
         kw.setdefault('line_height', 1.2)
         super().__init__(**kw)
         
+        self.register_event_type('on_long_press')
+        self._long_press_ev = None
+        self._start_pos = None
+
         self.bind(width=self._sync_text_size,
                   texture_size=self._sync_height,
                   selected=self._sync_hl)
         self._sync_text_size()
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos):
+            self._start_pos = touch.pos
+            # 1.5 秒长按判定
+            self._long_press_ev = Clock.schedule_once(self._trigger_long_press, 1.5)
+        return super().on_touch_down(touch)
+
+    def on_touch_move(self, touch):
+        if self._start_pos:
+            # 滑动距离超过 15 像素则取消长按，绝不误触
+            if Vector(touch.pos).distance(self._start_pos) > 15:
+                self._cancel_long_press()
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        self._cancel_long_press()
+        return super().on_touch_up(touch)
+
+    def _cancel_long_press(self):
+        if self._long_press_ev:
+            self._long_press_ev.cancel()
+            self._long_press_ev = None
+        self._start_pos = None
+
+    def _trigger_long_press(self, dt):
+        self._cancel_long_press()
+        self.dispatch('on_long_press')
+
+    def on_long_press(self, *args):
+        pass
 
     def _sync_text_size(self, *a):
         if self.width > 0:
@@ -546,8 +589,10 @@ class ReaderScreen(Screen):
         self.tts_para = 0
         self.reading = False
         self._restoring = False
+        self._auto_loading = False
         self._save_ev = None
         self._setting_save_ev = None
+        
         self.tts = TTSEngine()
         self.tts.on_utterance_done = self._on_tts_done
         if self.tts.available:
@@ -585,8 +630,15 @@ class ReaderScreen(Screen):
         self.top_bar.add_widget(self.btn_catalog)
         root.add_widget(self.top_bar)
 
-        self.sv = ScrollView(do_scroll_x=False, scroll_timeout=100, scroll_distance=dp(15), smooth_scroll_end=10)
+        # 优化滚动性能：移除结尾动画，调小滑动灵敏度
+        self.sv = ScrollView(
+            do_scroll_x=False, 
+            scroll_timeout=50, 
+            scroll_distance=dp(10), 
+            smooth_scroll_end=0
+        )
         self.sv.bind(scroll_y=self._on_scroll)
+        
         self.content = GridLayout(cols=1, spacing=dp(10),
                                   size_hint_y=None,
                                   padding=(dp(16), dp(14)))
@@ -660,15 +712,16 @@ class ReaderScreen(Screen):
         self.para_texts = split_paragraphs(text)
         self.selected_para = None
         self._render_paragraphs()
+        
+        # 确保切换章节后，强行回到顶部
         self._restoring = True
-        Clock.schedule_once(lambda dt: self._restore_scroll(scroll), 0.2)
-
-    def _restore_scroll(self, scroll):
-        try:
-            self.sv.scroll_y = 1.0 if scroll is None else max(0.0, min(1.0, scroll))
-        except Exception:
-            pass
-        self._restoring = False
+        target_scroll = 1.0 if scroll is None else scroll
+        
+        def _do_scroll(dt):
+            self.sv.scroll_y = target_scroll
+            self._restoring = False
+            
+        Clock.schedule_once(_do_scroll, 0.1)
 
     def _render_paragraphs(self):
         self.content.clear_widgets()
@@ -687,20 +740,22 @@ class ReaderScreen(Screen):
             )
             lbl.normal_color = fg
             lbl.color = fg
-            lbl.bind(on_release=self._on_para_click)
+            # 绑定长按事件
+            lbl.bind(on_long_press=self._on_para_long_press)
             self.content.add_widget(lbl)
             self.para_widgets.append(lbl)
 
-    def _on_para_click(self, lbl):
+    def _on_para_long_press(self, lbl):
         if self.selected_para is not None and self.selected_para < len(self.para_widgets):
             self.para_widgets[self.selected_para].selected = False
         self.selected_para = lbl.index
         lbl.selected = True
-        toast('已选择此段作为朗读起点', 1.0)
+        toast('已选择此段作为朗读起点', 1.5)
 
     def chapter_step(self, delta):
         idx = self.current_chapter + delta
         if 0 <= idx < len(self.chapters):
+            # 强制回到章节开头
             self.load_chapter(idx, 1.0)
         else:
             toast('已经是%s了' % ('最后一章' if delta > 0 else '第一章'))
@@ -819,6 +874,17 @@ class ReaderScreen(Screen):
     def _on_scroll(self, *a):
         if self._restoring or not self.book:
             return
+            
+        # 滚动到底部自动加载下一章
+        if self.sv.scroll_y <= 0.01 and not getattr(self, '_auto_loading', False):
+            self._auto_loading = True
+            def auto_next(dt):
+                self._auto_loading = False
+                if self.current_chapter + 1 < len(self.chapters):
+                    self.load_chapter(self.current_chapter + 1, 1.0)
+            Clock.schedule_once(auto_next, 0.5)
+
+        # 保存进度
         if self._save_ev:
             self._save_ev.cancel()
         self._save_ev = Clock.schedule_once(lambda dt: self.save_progress(), 0.8)
@@ -834,7 +900,15 @@ class ReaderScreen(Screen):
 
     def show_catalog(self):
         box = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
-        sv = ScrollView()
+        
+        # 目录快速滚动条加粗
+        sv = ScrollView(
+            scroll_type=['bars', 'content'],
+            bar_width=dp(20),
+            bar_color=(0.3, 0.65, 0.9, 1),
+            bar_inactive_color=(0.3, 0.65, 0.9, 0.5)
+        )
+        
         g = GridLayout(cols=1, size_hint_y=None, spacing=dp(2))
         g.bind(minimum_height=g.setter('height'))
         popup = Popup(title='目录（共 %d 章）' % len(self.chapters),
@@ -933,7 +1007,6 @@ class ReaderScreen(Screen):
         try:
             Intent = autoclass('android.content.Intent')
             PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            # 跳转系统 TTS 设置界面的 Action
             intent = Intent('com.android.settings.TTS_SETTINGS')
             PythonActivity.mActivity.startActivity(intent)
             toast('正在跳转系统语音设置...', 2.0)
@@ -945,16 +1018,15 @@ class ReaderScreen(Screen):
             self.stop_tts()
             return
         
-        # 如果 TTS 不可用，弹出真正的错误原因，并引导设置
         if not self.tts.available:
-            self.tts.init() # 再试一次
+            self.tts.init()
             if not self.tts.available:
                 msg = getattr(self.tts, 'error_msg', '')
                 if not msg:
                     msg = "手机 TTS 服务未开启"
                 popup = Popup(title='语音功能不可用', title_font=FONT_NAME, size_hint=(0.85, 0.35))
                 box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(10))
-                lbl = L(text="原因: %s\n\n请去手机系统设置中，确保已安装并启用了中文语音包（如 iQOO 系统自带的 aiservicetts）。" % msg, halign='center')
+                lbl = L(text="原因: %s\n\n请去手机系统设置中，确保已安装并启用了中文语音包。" % msg, halign='center')
                 lbl.text_size = (Window.width * 0.7, None)
                 box.add_widget(lbl)
                 btn_layout = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
