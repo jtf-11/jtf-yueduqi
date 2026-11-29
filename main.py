@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 TXT 小说阅读器（Kivy / Android）
-纯阅读版：极速滑动、无 TTS、无长按
+纯阅读版：极速滑动、无 TTS、无自动下一章
 """
 import os
 import re
@@ -42,7 +42,6 @@ if not IS_ANDROID:
     except Exception:
         pass
 else:
-    # 修复导入文件报错，将必需的安卓类在这里全局导入
     from jnius import autoclass
     from android import mActivity
 
@@ -403,7 +402,7 @@ class LibraryScreen(Screen):
 
 
 # ============================================================
-# 阅读页（纯阅读，极速滑动，无自动下一章）
+# 阅读页
 # ============================================================
 class ReaderScreen(Screen):
     def __init__(self, **kw):
@@ -452,19 +451,23 @@ class ReaderScreen(Screen):
         self.top_bar.add_widget(self.btn_catalog)
         root.add_widget(self.top_bar)
 
-        # 极度优化触摸参数，防止滑动失灵
+        # 【核心修改】恢复 Kivy 默认最稳的触摸判定，加入超快滑动特效
         self.sv = ScrollView(
             do_scroll_x=False,
-            scroll_timeout=40,       # 极短的判定时间，稍微一动就认为是滑动
-            scroll_distance=dp(8),    # 极小的判定距离
-            smooth_scroll_end=0,     # 关闭平滑滚动，完全跟手
-            bar_width=0              # 隐藏滚动条，防止手指误触滚动条导致滑动失效
+            do_scroll_y=True,
+            smooth_scroll_end=0,        # 关闭平滑惯性，完全跟手
+            bar_width=0,                # 隐藏滚动条，防止触摸拦截
+            scroll_type=['content']     # 仅滑动内容区域
         )
         self.sv.bind(scroll_y=self._on_scroll)
         
-        self.content = GridLayout(cols=1, spacing=dp(10),
-                                  size_hint_y=None,
-                                  padding=(dp(16), dp(14)))
+        # 确保内容宽度填满，防止计算宽度出错导致无法滑动
+        self.content = GridLayout(
+            cols=1, 
+            spacing=dp(10),
+            size_hint=(1, None), 
+            padding=(dp(16), dp(14))
+        )
         self.content.bind(minimum_height=self.content.setter('height'))
         self.sv.add_widget(self.content)
         root.add_widget(self.sv)
@@ -683,11 +686,10 @@ class ReaderScreen(Screen):
         if self._restoring or not self.book:
             return
             
-        # 自动加载下一章的功能已移除
-        # 只在滚动时保存进度
+        # 保存进度定时器优化，减少主线程负担
         if self._save_ev:
             self._save_ev.cancel()
-        self._save_ev = Clock.schedule_once(lambda dt: self.save_progress(), 0.8)
+        self._save_ev = Clock.schedule_once(lambda dt: self.save_progress(), 1.0)
 
     def save_progress(self):
         if not self.book:
