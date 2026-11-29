@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 TXT 小说阅读器（Kivy / Android）
+纯阅读版：极速滑动、无 TTS、无长按
 """
 import os
 import re
@@ -10,12 +11,10 @@ import hashlib
 import traceback
 from kivy.config import Config
 
-# 安卓渲染优化：强制使用 GPU 最优后端
+# 安卓渲染优化
 if platform := __import__('kivy.utils', fromlist=['platform']).platform:
     if platform == 'android':
-        Config.set('graphics', 'multisamples', '0') # 关闭多重采样，极大降低 GPU 负担
-
-import traceback
+        Config.set('graphics', 'multisamples', '0') 
 
 from kivy.app import App
 from kivy.clock import Clock
@@ -23,8 +22,7 @@ from kivy.core.text import LabelBase
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
-from kivy.properties import NumericProperty, BooleanProperty, ListProperty
-from kivy.vector import Vector
+from kivy.properties import NumericProperty, BooleanProperty
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
 from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.gridlayout import GridLayout
@@ -215,139 +213,9 @@ class Book:
 
 
 # ============================================================
-# TTS
+# 纯文本段落 Label（放弃一切触摸拦截，保证滚动丝滑）
 # ============================================================
-_TTS_OK = False
-if IS_ANDROID:
-    try:
-        from jnius import autoclass, cast, PythonJavaClass, java_method
-        from android import mActivity
-        _TTS_OK = True
-    except Exception as e:
-        print('pyjnius import fail:', e)
-
-
-if _TTS_OK:
-    class _InitListener(PythonJavaClass):
-        __javainterfaces__ = ['android/speech/tts/TextToSpeech$OnInitListener']
-        __javacontext__ = 'app'
-        def __init__(self, cb):
-            super().__init__()
-            self._cb = cb
-        @java_method('(I)V')
-        def onInit(self, status):
-            self._cb(status)
-
-    class _UttListener(PythonJavaClass):
-        __javainterfaces__ = ['android/speech/tts/UtteranceProgressListener']
-        __javacontext__ = 'app'
-        def __init__(self, on_done):
-            super().__init__()
-            self._on_done = on_done
-        @java_method('(Ljava/lang/String;)V')
-        def onStart(self, utteranceId): pass
-        @java_method('(Ljava/lang/String;)V')
-        def onDone(self, utteranceId):
-            self._on_done(utteranceId)
-        @java_method('(Ljava/lang/String;I)V')
-        def onError(self, utteranceId, errorCode):
-            self._on_done(utteranceId)
-
-
-class TTSEngine:
-    def __init__(self):
-        self.available = _TTS_OK
-        self.ready = False
-        self._tts = None
-        self._init_l = None
-        self._utt_l = None
-        self.on_utterance_done = None
-        self.error_msg = ""
-
-    def init(self):
-        if not self.available:
-            return
-        try:
-            TextToSpeech = autoclass('android.speech.tts.TextToSpeech')
-            self._init_l = _InitListener(self._on_init)
-            self._tts = TextToSpeech(mActivity, self._init_l)
-            UttListener = autoclass('android.speech.tts.UtteranceProgressListener')
-            self._utt_l = _UttListener(self._on_done)
-            self._tts.setOnUtteranceProgressListener(
-                cast(UttListener, self._utt_l))
-        except Exception as e:
-            self.available = False
-            self.error_msg = "TTS初始化异常: %s" % e
-            print('TTS init error:', e)
-
-    def _on_init(self, status):
-        def _do(dt):
-            if status != 0:
-                self.available = False
-                self.error_msg = "初始化失败(代码: %d)" % status
-                return
-            try:
-                Locale = autoclass('java.util.Locale')
-                r1 = self._tts.setLanguage(Locale.SIMPLIFIED_CHINESE)
-                if r1 < 0:
-                    r2 = self._tts.setLanguage(Locale.CHINA)
-                    if r2 < 0:
-                        self._tts.setLanguage(Locale.CHINESE)
-                
-                if self._tts.isLanguageAvailable(Locale.SIMPLIFIED_CHINESE) < 0:
-                    self.available = False
-                    self.error_msg = "手机缺少中文语音包，请去系统设置下载"
-                    return
-
-                self._tts.setSpeechRate(1.0)
-                self._tts.setPitch(1.0)
-                self.ready = True
-            except Exception as e:
-                self.error_msg = "设置语言异常: %s" % e
-                print('TTS setLanguage error:', e)
-        Clock.schedule_once(_do, 0)
-
-    def _on_done(self, utteranceId):
-        cb = self.on_utterance_done
-        if cb:
-            Clock.schedule_once(lambda dt: cb(utteranceId), 0)
-
-    def speak(self, text, uid='u'):
-        if not (self._tts and self.ready):
-            return False
-        try:
-            self._tts.speak(text, 0, None, uid)
-            return True
-        except Exception as e:
-            print('speak error:', e)
-            return False
-
-    def stop(self):
-        if self._tts:
-            try: self._tts.stop()
-            except Exception: pass
-
-    def shutdown(self):
-        if self._tts:
-            try:
-                self._tts.stop()
-                self._tts.shutdown()
-            except Exception:
-                pass
-            self._tts = None
-            self.ready = False
-
-
-# ============================================================
-# 段落 Label（支持长按，性能更好）
-# ============================================================
-class ParagraphLabel(ButtonBehavior, Label):
-    index = NumericProperty(-1)
-    selected = BooleanProperty(False)
-    
-    normal_color = ListProperty([0, 0, 0, 1])
-    highlight_color = ListProperty([0.85, 0.2, 0.2, 1])
-
+class ParagraphLabel(Label):
     def __init__(self, **kw):
         kw.setdefault('font_name', FONT_NAME)
         kw.setdefault('halign', 'left')
@@ -357,45 +225,9 @@ class ParagraphLabel(ButtonBehavior, Label):
         kw.setdefault('line_height', 1.2)
         super().__init__(**kw)
         
-        self.register_event_type('on_long_press')
-        self._long_press_ev = None
-        self._start_pos = None
-
         self.bind(width=self._sync_text_size,
-                  texture_size=self._sync_height,
-                  selected=self._sync_hl)
+                  texture_size=self._sync_height)
         self._sync_text_size()
-
-    def on_touch_down(self, touch):
-        if self.collide_point(*touch.pos):
-            self._start_pos = touch.pos
-            # 1.5 秒长按判定
-            self._long_press_ev = Clock.schedule_once(self._trigger_long_press, 1.5)
-        return super().on_touch_down(touch)
-
-    def on_touch_move(self, touch):
-        if self._start_pos:
-            # 滑动距离超过 15 像素则取消长按，绝不误触
-            if Vector(touch.pos).distance(self._start_pos) > 15:
-                self._cancel_long_press()
-        return super().on_touch_move(touch)
-
-    def on_touch_up(self, touch):
-        self._cancel_long_press()
-        return super().on_touch_up(touch)
-
-    def _cancel_long_press(self):
-        if self._long_press_ev:
-            self._long_press_ev.cancel()
-            self._long_press_ev = None
-        self._start_pos = None
-
-    def _trigger_long_press(self, dt):
-        self._cancel_long_press()
-        self.dispatch('on_long_press')
-
-    def on_long_press(self, *args):
-        pass
 
     def _sync_text_size(self, *a):
         if self.width > 0:
@@ -403,12 +235,6 @@ class ParagraphLabel(ButtonBehavior, Label):
 
     def _sync_height(self, *a):
         self.height = max(self.texture_size[1], dp(22))
-
-    def _sync_hl(self, *a):
-        if self.selected:
-            self.color = self.highlight_color
-        else:
-            self.color = self.normal_color
 
 
 # ============================================================
@@ -573,7 +399,7 @@ class LibraryScreen(Screen):
 
 
 # ============================================================
-# 阅读页
+# 阅读页（纯阅读，无 TTS，极速滑动）
 # ============================================================
 class ReaderScreen(Screen):
     def __init__(self, **kw):
@@ -585,18 +411,11 @@ class ReaderScreen(Screen):
         self.para_texts = []
         self.para_widgets = []
         self.current_chapter = 0
-        self.selected_para = None
-        self.tts_para = 0
-        self.reading = False
         self._restoring = False
         self._auto_loading = False
         self._save_ev = None
         self._setting_save_ev = None
         
-        self.tts = TTSEngine()
-        self.tts.on_utterance_done = self._on_tts_done
-        if self.tts.available:
-            self.tts.init()
         self._build_ui()
         try:
             Window.bind(on_resize=self._on_window_resize)
@@ -630,13 +449,8 @@ class ReaderScreen(Screen):
         self.top_bar.add_widget(self.btn_catalog)
         root.add_widget(self.top_bar)
 
-        # 优化滚动性能：移除结尾动画，调小滑动灵敏度
-        self.sv = ScrollView(
-            do_scroll_x=False, 
-            scroll_timeout=50, 
-            scroll_distance=dp(10), 
-            smooth_scroll_end=0
-        )
+        # 使用最为平滑的默认滚动参数
+        self.sv = ScrollView(do_scroll_x=False, scroll_timeout=100, scroll_distance=dp(15))
         self.sv.bind(scroll_y=self._on_scroll)
         
         self.content = GridLayout(cols=1, spacing=dp(10),
@@ -646,18 +460,22 @@ class ReaderScreen(Screen):
         self.sv.add_widget(self.content)
         root.add_widget(self.sv)
 
+        # 底部栏：移除朗读，加入「目录」
         self.bottom = BoxLayout(size_hint_y=None, height=dp(54),
-                                padding=(dp(4), dp(6)), spacing=dp(4))
-        self.btn_prev = B(text='上一章', font_size=sp(12),
+                                padding=(dp(4), dp(6)), spacing=dp(8))
+        self.btn_prev = B(text='上一章', font_size=sp(14),
                           on_release=lambda *a: self.chapter_step(-1))
-        self.btn_read = B(text='朗读', font_size=sp(13),
-                          background_color=(0.85, 0.45, 0.15, 1),
-                          on_release=lambda *a: self.toggle_tts())
-        self.btn_settings = B(text='设置', font_size=sp(12),
+        
+        # 底部的目录按钮，方便单手操作
+        self.btn_bot_catalog = B(text='目录', font_size=sp(14),
+                                 background_color=(0.4, 0.6, 0.85, 1),
+                                 on_release=lambda *a: self.show_catalog())
+                                 
+        self.btn_settings = B(text='设置', font_size=sp(14),
                               on_release=lambda *a: self.show_settings())
-        self.btn_next = B(text='下一章', font_size=sp(12),
+        self.btn_next = B(text='下一章', font_size=sp(14),
                           on_release=lambda *a: self.chapter_step(1))
-        for w in (self.btn_prev, self.btn_read, self.btn_settings, self.btn_next):
+        for w in (self.btn_prev, self.btn_bot_catalog, self.btn_settings, self.btn_next):
             self.bottom.add_widget(w)
         root.add_widget(self.bottom)
         self.add_widget(root)
@@ -672,7 +490,6 @@ class ReaderScreen(Screen):
             self._apply_uv(self._bg_img_rect.texture)
 
     def _go_back(self):
-        self.stop_tts()
         self.save_progress()
         self.app.library_screen.refresh()
         self.app.sm.transition = SlideTransition(direction='right')
@@ -698,11 +515,9 @@ class ReaderScreen(Screen):
         scroll = book.progress.get('scroll', 1.0) if book.progress else 1.0
         self.load_chapter(idx, scroll)
 
-    def load_chapter(self, idx, scroll=None, keep_tts=False):
+    def load_chapter(self, idx, scroll=None):
         if not self.book:
             return
-        if not keep_tts:
-            self.stop_tts()
         self.current_chapter = idx
         ch = self.chapters[idx]
         start = ch['start']
@@ -710,10 +525,8 @@ class ReaderScreen(Screen):
         text = self.book_text[start:end]
         self.lbl_chapter.text = ch['title']
         self.para_texts = split_paragraphs(text)
-        self.selected_para = None
         self._render_paragraphs()
         
-        # 确保切换章节后，强行回到顶部
         self._restoring = True
         target_scroll = 1.0 if scroll is None else scroll
         
@@ -731,31 +544,19 @@ class ReaderScreen(Screen):
         theme = THEME_MAP.get(self.book.theme, THEMES[0])
         fg = get_color_from_hex(theme['fg'])
         
-        for i, p in enumerate(self.para_texts):
+        for p in self.para_texts:
             lbl = ParagraphLabel(
                 text=p,
                 font_size=sp(self.book.font_size),
                 line_height=self.book.line_spacing,
-                index=i,
+                color=fg,
             )
-            lbl.normal_color = fg
-            lbl.color = fg
-            # 绑定长按事件
-            lbl.bind(on_long_press=self._on_para_long_press)
             self.content.add_widget(lbl)
             self.para_widgets.append(lbl)
-
-    def _on_para_long_press(self, lbl):
-        if self.selected_para is not None and self.selected_para < len(self.para_widgets):
-            self.para_widgets[self.selected_para].selected = False
-        self.selected_para = lbl.index
-        lbl.selected = True
-        toast('已选择此段作为朗读起点', 1.5)
 
     def chapter_step(self, delta):
         idx = self.current_chapter + delta
         if 0 <= idx < len(self.chapters):
-            # 强制回到章节开头
             self.load_chapter(idx, 1.0)
         else:
             toast('已经是%s了' % ('最后一章' if delta > 0 else '第一章'))
@@ -769,7 +570,6 @@ class ReaderScreen(Screen):
         fg = get_color_from_hex(t['fg'])
         self._bg_color.rgba = bg
         for lbl in self.para_widgets:
-            lbl.normal_color = fg
             lbl.color = fg
         self.lbl_chapter.color = fg
         for b in (self.btn_back, self.btn_catalog):
@@ -884,7 +684,6 @@ class ReaderScreen(Screen):
                     self.load_chapter(self.current_chapter + 1, 1.0)
             Clock.schedule_once(auto_next, 0.5)
 
-        # 保存进度
         if self._save_ev:
             self._save_ev.cancel()
         self._save_ev = Clock.schedule_once(lambda dt: self.save_progress(), 0.8)
@@ -901,7 +700,6 @@ class ReaderScreen(Screen):
     def show_catalog(self):
         box = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
         
-        # 目录快速滚动条加粗
         sv = ScrollView(
             scroll_type=['bars', 'content'],
             bar_width=dp(20),
@@ -1003,106 +801,6 @@ class ReaderScreen(Screen):
                          on_release=lambda *a: popup.dismiss()))
         popup.open()
 
-    def open_tts_settings(self):
-        try:
-            Intent = autoclass('android.content.Intent')
-            PythonActivity = autoclass('org.kivy.android.PythonActivity')
-            intent = Intent('com.android.settings.TTS_SETTINGS')
-            PythonActivity.mActivity.startActivity(intent)
-            toast('正在跳转系统语音设置...', 2.0)
-        except Exception as e:
-            toast('无法打开系统设置，请手动去手机设置中寻找', 3.0)
-
-    def toggle_tts(self):
-        if self.reading:
-            self.stop_tts()
-            return
-        
-        if not self.tts.available:
-            self.tts.init()
-            if not self.tts.available:
-                msg = getattr(self.tts, 'error_msg', '')
-                if not msg:
-                    msg = "手机 TTS 服务未开启"
-                popup = Popup(title='语音功能不可用', title_font=FONT_NAME, size_hint=(0.85, 0.35))
-                box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(10))
-                lbl = L(text="原因: %s\n\n请去手机系统设置中，确保已安装并启用了中文语音包。" % msg, halign='center')
-                lbl.text_size = (Window.width * 0.7, None)
-                box.add_widget(lbl)
-                btn_layout = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-                btn_layout.add_widget(B(text='去系统设置', background_color=(0.3, 0.65, 0.9, 1), on_release=lambda *a: (popup.dismiss(), self.open_tts_settings())))
-                btn_layout.add_widget(B(text='关闭', on_release=lambda *a: popup.dismiss()))
-                box.add_widget(btn_layout)
-                popup.content = box
-                popup.open()
-                return
-                
-        if not self.tts.ready:
-            toast('引擎正在初始化，请稍等1秒再点', 2.0)
-            self.tts.init()
-            return
-
-        if not self.para_texts:
-            toast('当前章节没有可朗读内容')
-            return
-            
-        self.reading = True
-        self.btn_read.text = '停止'
-        self.btn_read.background_color = (0.85, 0.2, 0.2, 1)
-        self.tts_para = self.selected_para if self.selected_para is not None else 0
-        self._speak_current()
-
-    def _speak_current(self):
-        if not self.reading:
-            return
-        n = len(self.para_texts)
-        while self.tts_para < n and not self.para_texts[self.tts_para].strip():
-            self.tts_para += 1
-        if self.tts_para >= n:
-            if self.current_chapter + 1 < len(self.chapters):
-                self.load_chapter(self.current_chapter + 1, 1.0, keep_tts=True)
-                self.tts_para = 0
-                self.selected_para = None
-                self.reading = True
-                self.btn_read.text = '停止'
-                self.btn_read.background_color = (0.85, 0.2, 0.2, 1)
-                Clock.schedule_once(lambda dt: self._speak_current(), 0.8)
-            else:
-                toast('已朗读到全书结尾')
-                self.stop_tts()
-            return
-        self._highlight_tts_para(self.tts_para)
-        ok = self.tts.speak(self.para_texts[self.tts_para], 'p%d' % self.tts_para)
-        if not ok:
-            self.stop_tts()
-            toast('朗读失败，语音引擎拒绝服务')
-
-    def _on_tts_done(self, uid):
-        if not self.reading:
-            return
-        self.tts_para += 1
-        Clock.schedule_once(lambda dt: self._speak_current(), 0.15)
-
-    def _highlight_tts_para(self, idx):
-        if self.selected_para is not None and self.selected_para < len(self.para_widgets):
-            self.para_widgets[self.selected_para].selected = False
-        self.selected_para = idx
-        if idx < len(self.para_widgets):
-            self.para_widgets[idx].selected = True
-            try:
-                self.sv.scroll_to(self.para_widgets[idx], padding=dp(60))
-            except Exception:
-                pass
-
-    def stop_tts(self):
-        self.reading = False
-        self.tts.stop()
-        try:
-            self.btn_read.text = '朗读'
-            self.btn_read.background_color = (0.85, 0.45, 0.15, 1)
-        except Exception:
-            pass
-
 
 # ============================================================
 # App
@@ -1163,7 +861,6 @@ class NovelReaderApp(App):
     def on_stop(self):
         try:
             self.reader_screen.save_progress()
-            self.reader_screen.tts.shutdown()
         except Exception:
             pass
 
@@ -1186,10 +883,6 @@ class NovelReaderApp(App):
     def delete_book(self, book):
         rs = self.reader_screen
         if rs.book is not None and rs.book.id == book.id:
-            try:
-                rs.stop_tts()
-            except Exception:
-                pass
             for attr in ('_save_ev', '_setting_save_ev'):
                 ev = getattr(rs, attr, None)
                 if ev is not None:
@@ -1203,7 +896,6 @@ class NovelReaderApp(App):
             rs.chapters = []
             rs.para_texts = []
             rs.para_widgets = []
-            rs.selected_para = None
             rs.current_chapter = 0
             try:
                 rs.content.clear_widgets()
