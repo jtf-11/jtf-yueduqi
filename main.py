@@ -41,6 +41,10 @@ if not IS_ANDROID:
         Window.size = (420, 760)
     except Exception:
         pass
+else:
+    # 修复导入文件报错，将必需的安卓类在这里全局导入
+    from jnius import autoclass
+    from android import mActivity
 
 
 # ============================================================
@@ -466,7 +470,6 @@ class ReaderScreen(Screen):
         self.btn_prev = B(text='上一章', font_size=sp(14),
                           on_release=lambda *a: self.chapter_step(-1))
         
-        # 底部的目录按钮，方便单手操作
         self.btn_bot_catalog = B(text='目录', font_size=sp(14),
                                  background_color=(0.4, 0.6, 0.85, 1),
                                  on_release=lambda *a: self.show_catalog())
