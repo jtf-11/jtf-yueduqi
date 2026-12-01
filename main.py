@@ -288,47 +288,59 @@ class BookItem(FloatLayout):
         self.del_btn = B(text='删除', size_hint=(None, 1), width=dp(70),
                          pos_hint={'right': 1},
                          background_color=(0.85, 0.3, 0.3, 1),
-                         on_press=lambda *a: on_delete(book))
+                         on_press=lambda *a: on_delete(book)) 
         self.add_widget(self.del_btn)
 
         # 顶层：书籍信息
         self.content = _OpenArea(book, size_hint=(1, 1))
         self.add_widget(self.content)
 
+    def close_swipe(self):
+        """收回左滑菜单"""
+        if self.content.x < 0:
+            Animation(x=0, d=0.1).start(self.content)
+
     def on_touch_down(self, touch):
         if self.collide_point(*touch.pos):
+            # 如果已经滑开
+            if self.content.x < 0:
+                # 如果点击的是右侧“删除”按钮区域，事件放行给底层的 del_btn
+                if touch.x > self.width - self.del_btn.width:
+                    return super().on_touch_down(touch)
+                else:
+                    # 点击左侧正文区域，收回菜单，并阻断事件（外层 LibraryScreen 也会拦截，这里双保险）
+                    self.close_swipe()
+                    return True
+
+            # 正常状态，记录初始触摸点
             touch.ud['start_x'] = touch.x
             touch.ud['start_y'] = touch.y
             touch.ud['content_start_x'] = self.content.x
             touch.ud['is_swiping'] = False
             
-            # 如果点击时是滑开状态，先收回
-            if self.content.x != 0:
-                touch.ud['is_canceled'] = True
-                Animation(x=0, d=0.1).start(self.content)
-                return True
         return super().on_touch_down(touch)
 
     def on_touch_move(self, touch):
-        if self.collide_point(*touch.pos) and 'start_x' in touch.ud:
+        if 'start_x' not in touch.ud:
+            return super().on_touch_move(touch)
+
+        if self.collide_point(*touch.pos):
             dx = touch.x - touch.ud['start_x']
             dy = touch.y - touch.ud['start_y']
             
-            if not touch.ud.get('is_canceled', False):
-                if not touch.ud['is_swiping']:
-                    # 降低判定门槛：只要水平移动大于 dp(5) 且大于垂直位移
-                    if abs(dx) > dp(5) and abs(dx) > abs(dy):
-                        touch.ud['is_swiping'] = True
-                        touch.grab(self)
-                
-                if touch.ud['is_swiping'] and touch.grab_current is self:
-                    new_x = touch.ud['content_start_x'] + dx
-                    if new_x > 0: 
-                        new_x = 0
-                    if new_x < -self.del_btn.width: 
-                        new_x = -self.del_btn.width
-                    self.content.x = new_x
-                    return True # 阻止 ScrollView 滚动
+            if not touch.ud['is_swiping']:
+                if abs(dx) > dp(5) and abs(dx) > abs(dy):
+                    touch.ud['is_swiping'] = True
+                    touch.grab(self)
+            
+            if touch.ud['is_swiping'] and touch.grab_current is self:
+                new_x = touch.ud['content_start_x'] + dx
+                if new_x > 0: 
+                    new_x = 0
+                if new_x < -self.del_btn.width: 
+                    new_x = -self.del_btn.width
+                self.content.x = new_x
+                return True 
                     
         return super().on_touch_move(touch)
 
@@ -336,7 +348,6 @@ class BookItem(FloatLayout):
         if touch.grab_current is self:
             touch.ungrab(self)
             if touch.ud.get('is_swiping', False):
-                # 超过一半吸附，否则回弹
                 if self.content.x < -self.del_btn.width / 2:
                     Animation(x=-self.del_btn.width, d=0.1).start(self.content)
                 else:
@@ -346,8 +357,9 @@ class BookItem(FloatLayout):
         if self.collide_point(*touch.pos) and 'start_x' in touch.ud:
             dx = touch.x - touch.ud['start_x']
             dy = touch.y - touch.ud['start_y']
-            if not touch.ud.get('is_swiping', False) and not touch.ud.get('is_canceled', False):
-                if abs(dx) < dp(10) and abs(dy) < dp(10):
+            
+            if not touch.ud.get('is_swiping', False):
+                if abs(dx) < dp(10) and abs(dy) < dp(10) and touch.ud.get('content_start_x') == 0:
                     self.on_open(self.book)
                     return True
                     
@@ -383,6 +395,23 @@ class LibraryScreen(Screen):
         self.sv.add_widget(self.list_box)
         root.add_widget(self.sv)
         self.add_widget(root)
+
+    def on_touch_down(self, touch):
+        # 全局拦截：只要有触摸发生，检查是否有滑开的书籍
+        for child in self.list_box.children:
+            if isinstance(child, BookItem):
+                if child.content.x < 0:
+                    # 判断当前点击是否点在它的“删除”按钮上
+                    is_del_btn = False
+                    if child.collide_point(*touch.pos):
+                        if touch.x > child.width - child.del_btn.width:
+                            is_del_btn = True
+                    
+                    # 如果点的不是删除按钮，收回菜单
+                    if not is_del_btn:
+                        child.close_swipe()
+                        
+        return super().on_touch_down(touch)
 
     def _sync_bg(self, *a):
         self._bg.pos = self.pos
