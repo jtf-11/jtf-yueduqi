@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 TXT 小说阅读器（Kivy / Android）
-纯阅读版：极速滑动、无 TTS、无自动下一章
+纯阅读版：极速滑动、无 TTS、无自动下一章、左滑删除
 """
 import os
 import re
 import json
-import time
 import hashlib
 import traceback
 from kivy.config import Config
@@ -22,14 +21,14 @@ from kivy.core.text import LabelBase
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
-from kivy.properties import NumericProperty, BooleanProperty
+from kivy.animation import Animation
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
 from kivy.uix.button import Button
-from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.popup import Popup
 from kivy.uix.slider import Slider
 from kivy.graphics import Color, Rectangle
@@ -100,6 +99,7 @@ def L(text='', **kw):
 def B(text='', **kw):
     kw.setdefault('font_name', FONT_NAME)
     kw.setdefault('background_normal', '')
+    kw.setdefault('background_down', '') # 取消按下动画
     kw.setdefault('background_color', (0.25, 0.55, 0.85, 1))
     kw.setdefault('color', (1, 1, 1, 1))
     return Button(text=text, **kw)
@@ -124,7 +124,7 @@ DARK_THEMES = {'dark', 'navy'}
 # Toast
 # ============================================================
 _toast = None
-def toast(msg, duration=2.5):
+def toast(msg, duration=2.0):
     global _toast
     try:
         if _toast:
@@ -137,8 +137,8 @@ def toast(msg, duration=2.5):
         lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
         
         pop = Popup(title='', separator_height=0, title_font=FONT_NAME,
-                    content=lbl,
-                    size_hint=(0.85, None), height=dp(100), auto_dismiss=True)
+                    content=lbl, auto_dismiss=True,
+                    size_hint=(0.85, None), height=dp(100))
         _toast = pop
         pop.open()
         Clock.schedule_once(lambda dt: pop.dismiss(), duration)
@@ -241,20 +241,26 @@ class ParagraphLabel(Label):
 
 
 # ============================================================
-# 书架条目
+# 左滑删除 - 书本显示区
 # ============================================================
-class _OpenArea(ButtonBehavior, BoxLayout):
-    def __init__(self, book, on_open, **kw):
+class _OpenArea(BoxLayout):
+    def __init__(self, book, **kw):
         super().__init__(**kw)
         self.orientation = 'vertical'
         self.padding = (dp(14), dp(8))
         self.spacing = dp(2)
-        self.bind(on_release=lambda *a: on_open(book))
+        
+        with self.canvas.before:
+            Color(1, 1, 1, 1)
+            self._rect = Rectangle(pos=self.pos, size=self.size)
+        self.bind(pos=self._sync, size=self._sync)
+
         prog = book.progress or {}
         ch_idx = prog.get('chapter', 0)
         ch_title = ''
         if book.chapters and 0 <= ch_idx < len(book.chapters):
             ch_title = book.chapters[ch_idx].get('title', '')
+            
         self.add_widget(L(text=book.title, bold=True, font_size=sp(17),
                           color=(0.15, 0.15, 0.15, 1),
                           halign='left', valign='middle',
@@ -265,32 +271,83 @@ class _OpenArea(ButtonBehavior, BoxLayout):
                           halign='left', valign='middle',
                           size_hint_y=0.4))
 
-
-class BookItem(BoxLayout):
-    def __init__(self, book, on_open, on_delete, **kw):
-        super().__init__(**kw)
-        self.book = book
-        self.orientation = 'horizontal'
-        self.size_hint_y = None
-        self.height = dp(78)
-        self.spacing = 0
-        self.padding = 0
-        with self.canvas.before:
-            Color(1, 1, 1, 1)
-            self._rect = Rectangle(pos=self.pos, size=self.size)
-        self.bind(pos=self._sync, size=self._sync)
-        self.add_widget(_OpenArea(book, on_open, size_hint_x=1))
-        del_btn = B(text='删除',
-                    size_hint=(None, 1), width=dp(64),
-                    font_size=sp(13),
-                    background_color=(0.85, 0.3, 0.3, 1),
-                    color=(1, 1, 1, 1))
-        del_btn.bind(on_release=lambda *a: on_delete(book))
-        self.add_widget(del_btn)
-
     def _sync(self, *a):
         self._rect.pos = self.pos
         self._rect.size = self.size
+
+
+class BookItem(FloatLayout):
+    def __init__(self, book, on_open, on_delete, **kw):
+        super().__init__(**kw)
+        self.book = book
+        self.on_open = on_open
+        self.size_hint_y = None
+        self.height = dp(78)
+        
+        # 底层：删除按钮
+        self.del_btn = B(text='删除', size_hint=(None, 1), width=dp(70),
+                         pos_hint={'right': 1},
+                         background_color=(0.85, 0.3, 0.3, 1),
+                         on_press=lambda *a: on_delete(book)) # 使用 on_press 响应更快
+        self.add_widget(self.del_btn)
+
+        # 顶层：书籍信息
+        self.content = _OpenArea(book, size_hint=(1, 1))
+        self.add_widget(self.content)
+
+        self._touch_start_x = 0
+        self._touch_start_y = 0
+        self._content_start_x = 0
+        self._is_swiping = False
+
+    def on_touch_down(self, touch):
+        if self.collide_point(*touch.pos):
+            self._touch_start_x = touch.x
+            self._touch_start_y = touch.y
+            self._content_start_x = self.content.x
+            self._is_swiping = False
+            return super().on_touch_down(touch)
+        return False
+
+    def on_touch_move(self, touch):
+        if hasattr(self, '_touch_start_x'):
+            dx = touch.x - self._touch_start_x
+            dy = touch.y - self._touch_start_y
+            
+            if not self._is_swiping:
+                if abs(dx) > dp(10) and abs(dx) > abs(dy) * 1.5:
+                    self._is_swiping = True
+                    touch.grab(self)
+            
+            if self._is_swiping and touch.grab_current is self:
+                new_x = self._content_start_x + dx
+                if new_x > 0: new_x = 0
+                if new_x < -self.del_btn.width: new_x = -self.del_btn.width
+                self.content.x = new_x
+                return True
+        return super().on_touch_move(touch)
+
+    def on_touch_up(self, touch):
+        if hasattr(self, '_touch_start_x') and getattr(self, '_is_swiping', False) and touch.grab_current is self:
+            touch.ungrab(self)
+            self._is_swiping = False
+            dx = touch.x - self._touch_start_x
+            if self.content.x < -self.del_btn.width / 2:
+                Animation(x=-self.del_btn.width, d=0.1).start(self.content)
+            else:
+                Animation(x=0, d=0.1).start(self.content)
+            
+            if abs(dx) < dp(10) and self._content_start_x == 0:
+                self.on_open(self.book)
+            return True
+        
+        if hasattr(self, '_touch_start_x') and not getattr(self, '_is_swiping', False):
+            dx = touch.x - self._touch_start_x
+            dy = touch.y - self._touch_start_y
+            if abs(dx) < dp(10) and abs(dy) < dp(10) and self._content_start_x == 0:
+                self.on_open(self.book)
+        
+        return super().on_touch_up(touch)
 
 
 # ============================================================
@@ -311,13 +368,8 @@ class LibraryScreen(Screen):
         top.add_widget(L(text='我的书架', font_size=sp(20), bold=True,
                          halign='left', valign='middle',
                          text_size=(None, None)))
-        top.add_widget(B(text='日志', size_hint=(None, 1), width=dp(50),
-                         font_size=sp(12),
-                         background_color=(0.6, 0.6, 0.6, 1),
-                         on_release=self._show_log))
         top.add_widget(B(text='+ 导入', size_hint=(None, 1), width=dp(80),
-                         font_size=sp(14),
-                         on_release=lambda *a: self.app.pick_file()))
+                         font_size=sp(14), on_press=lambda *a: self.app.pick_file()))
         root.add_widget(top)
 
         self.sv = ScrollView(scroll_timeout=100, scroll_distance=dp(20))
@@ -331,35 +383,6 @@ class LibraryScreen(Screen):
     def _sync_bg(self, *a):
         self._bg.pos = self.pos
         self._bg.size = self.size
-
-    def _show_log(self):
-        path = getattr(self.app, '_debug_log_path', '')
-        try:
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
-                content = f.read()
-        except Exception as e:
-            content = '（无法读取日志: %s）' % e
-        
-        content = re.sub(r'[^\x20-\x7E\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\n\r\t]', '', content)
-        if not content.strip():
-            content = '（日志为空）'
-        if len(content) > 2000:
-            content = '...(前文省略)...\n' + content[-2000:]
-
-        popup = Popup(title='调试日志', title_font=FONT_NAME, size_hint=(0.95, 0.85))
-        box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
-        sv = ScrollView()
-        
-        lbl = L(text=content, halign='left', valign='top', size_hint_y=None, font_size=sp(11), color=(0,0,0,1))
-        lbl.text_size = (Window.width * 0.85, None)
-        lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
-        
-        sv.add_widget(lbl)
-        box.add_widget(sv)
-        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
-                         on_release=lambda *a: popup.dismiss()))
-        popup.content = box
-        popup.open()
 
     def refresh(self):
         self.list_box.clear_widgets()
@@ -385,18 +408,18 @@ class LibraryScreen(Screen):
         content.add_widget(L(text='确定删除《%s》吗？\n删除后无法恢复。' % book.title,
                              halign='center', valign='middle',
                              text_size=(dp(280), None)))
-        btns = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
-        popup = Popup(title='删除书籍', title_font=FONT_NAME,
+        btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(8))
+        popup = Popup(title='删除书籍', title_font=FONT_NAME, auto_dismiss=False,
                       content=content, size_hint=(0.82, 0.32))
         btns.add_widget(B(text='取消',
                           background_color=(0.55, 0.55, 0.55, 1),
-                          on_release=lambda *a: popup.dismiss()))
+                          on_press=lambda *a: popup.dismiss()))
         def do_del(*a):
             popup.dismiss()
             self.app.delete_book(book)
         btns.add_widget(B(text='删除',
                           background_color=(0.85, 0.3, 0.3, 1),
-                          on_release=do_del))
+                          on_press=do_del))
         content.add_widget(btns)
         popup.open()
 
@@ -439,29 +462,27 @@ class ReaderScreen(Screen):
                                  padding=(dp(6), 0), spacing=dp(4))
         self.btn_back = B(text='←', size_hint=(None, 1), width=dp(46),
                           font_size=sp(20), background_color=(0, 0, 0, 0),
-                          on_release=lambda *a: self._go_back())
+                          on_press=lambda *a: self._go_back())
         self.lbl_chapter = L(text='', font_size=sp(16), bold=True,
                              halign='left', valign='middle',
                              text_size=(None, None), shorten=True)
         self.btn_catalog = B(text='目录', size_hint=(None, 1), width=dp(58),
                              font_size=sp(13), background_color=(0, 0, 0, 0),
-                             on_release=lambda *a: self.show_catalog())
+                             on_press=lambda *a: self.show_catalog())
         self.top_bar.add_widget(self.btn_back)
         self.top_bar.add_widget(self.lbl_chapter)
         self.top_bar.add_widget(self.btn_catalog)
         root.add_widget(self.top_bar)
 
-        # 【核心修改】恢复 Kivy 默认最稳的触摸判定，加入超快滑动特效
         self.sv = ScrollView(
             do_scroll_x=False,
             do_scroll_y=True,
-            smooth_scroll_end=0,        # 关闭平滑惯性，完全跟手
-            bar_width=0,                # 隐藏滚动条，防止触摸拦截
-            scroll_type=['content']     # 仅滑动内容区域
+            smooth_scroll_end=0, 
+            bar_width=0,          
+            scroll_type=['content'] 
         )
         self.sv.bind(scroll_y=self._on_scroll)
         
-        # 确保内容宽度填满，防止计算宽度出错导致无法滑动
         self.content = GridLayout(
             cols=1, 
             spacing=dp(10),
@@ -472,20 +493,19 @@ class ReaderScreen(Screen):
         self.sv.add_widget(self.content)
         root.add_widget(self.sv)
 
-        # 底部栏
         self.bottom = BoxLayout(size_hint_y=None, height=dp(54),
                                 padding=(dp(4), dp(6)), spacing=dp(8))
         self.btn_prev = B(text='上一章', font_size=sp(14),
-                          on_release=lambda *a: self.chapter_step(-1))
+                          on_press=lambda *a: self.chapter_step(-1))
         
         self.btn_bot_catalog = B(text='目录', font_size=sp(14),
                                  background_color=(0.4, 0.6, 0.85, 1),
-                                 on_release=lambda *a: self.show_catalog())
+                                 on_press=lambda *a: self.show_catalog())
                                  
         self.btn_settings = B(text='设置', font_size=sp(14),
-                              on_release=lambda *a: self.show_settings())
+                              on_press=lambda *a: self.show_settings())
         self.btn_next = B(text='下一章', font_size=sp(14),
-                          on_release=lambda *a: self.chapter_step(1))
+                          on_press=lambda *a: self.chapter_step(1))
         for w in (self.btn_prev, self.btn_bot_catalog, self.btn_settings, self.btn_next):
             self.bottom.add_widget(w)
         root.add_widget(self.bottom)
@@ -536,19 +556,12 @@ class ReaderScreen(Screen):
         text = self.book_text[start:end]
         self.lbl_chapter.text = ch['title']
         self.para_texts = split_paragraphs(text)
+        
+        self.content.clear_widgets()
+        self.sv.scroll_y = 1.0 if scroll is None else scroll
         self._render_paragraphs()
-        
-        self._restoring = True
-        target_scroll = 1.0 if scroll is None else scroll
-        
-        def _do_scroll(dt):
-            self.sv.scroll_y = target_scroll
-            self._restoring = False
-            
-        Clock.schedule_once(_do_scroll, 0.1)
 
     def _render_paragraphs(self):
-        self.content.clear_widgets()
         self.para_widgets = []
         if not self.book:
             return
@@ -685,8 +698,6 @@ class ReaderScreen(Screen):
     def _on_scroll(self, *a):
         if self._restoring or not self.book:
             return
-            
-        # 保存进度定时器优化，减少主线程负担
         if self._save_ev:
             self._save_ev.cancel()
         self._save_ev = Clock.schedule_once(lambda dt: self.save_progress(), 1.0)
@@ -707,13 +718,15 @@ class ReaderScreen(Screen):
             scroll_type=['bars', 'content'],
             bar_width=dp(20),
             bar_color=(0.3, 0.65, 0.9, 1),
-            bar_inactive_color=(0.3, 0.65, 0.9, 0.5)
+            bar_inactive_color=(0.3, 0.65, 0.9, 0.5),
+            scroll_timeout=50
         )
         
         g = GridLayout(cols=1, size_hint_y=None, spacing=dp(2))
         g.bind(minimum_height=g.setter('height'))
         popup = Popup(title='目录（共 %d 章）' % len(self.chapters),
-                      title_font=FONT_NAME, content=box, size_hint=(0.9, 0.85))
+                      title_font=FONT_NAME, auto_dismiss=False, 
+                      content=box, size_hint=(0.9, 0.85))
         def jump(i):
             popup.dismiss()
             self.load_chapter(i, 1.0)
@@ -722,19 +735,20 @@ class ReaderScreen(Screen):
                     font_size=sp(14), halign='left',
                     background_color=(0.92, 0.92, 0.92, 1),
                     color=(0.15, 0.15, 0.15, 1))
-            btn.bind(on_release=lambda inst, i=i: jump(i))
+            btn.bind(on_press=lambda inst, i=i: jump(i))
             g.add_widget(btn)
         sv.add_widget(g)
         box.add_widget(sv)
-        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
-                         on_release=lambda *a: popup.dismiss()))
+        # 使用 on_press 并增大按钮，确保瞬间响应
+        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(50),
+                         on_press=lambda *a: popup.dismiss()))
         popup.open()
 
     def show_settings(self):
         box = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(10))
         popup = Popup(title='阅读设置', title_font=FONT_NAME,
-                      content=box, size_hint=(0.92, 0.88))
-        sv = ScrollView()
+                      auto_dismiss=False, content=box, size_hint=(0.92, 0.88))
+        sv = ScrollView(scroll_timeout=50)
         inner = BoxLayout(orientation='vertical', spacing=dp(10),
                           padding=(dp(6), dp(6)), size_hint_y=None)
         inner.bind(minimum_height=inner.setter('height'))
@@ -749,7 +763,7 @@ class ReaderScreen(Screen):
             btn = B(text=t['name'], font_size=sp(14),
                     background_color=get_color_from_hex(t['bg']),
                     color=get_color_from_hex(t['fg']))
-            btn.bind(on_release=lambda inst, k=t['key']: self.apply_theme(k))
+            btn.bind(on_press=lambda inst, k=t['key']: self.apply_theme(k))
             grid.add_widget(btn)
         inner.add_widget(grid)
 
@@ -759,10 +773,10 @@ class ReaderScreen(Screen):
         img_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
         img_row.add_widget(B(text='📷 选择图片', font_size=sp(14),
                              background_color=(0.3, 0.65, 0.9, 1),
-                             on_release=lambda *a: self.app.pick_image()))
+                             on_press=lambda *a: self.app.pick_image()))
         img_row.add_widget(B(text='🗑 清除图片', font_size=sp(14),
                              background_color=(0.85, 0.3, 0.3, 1),
-                             on_release=lambda *a: (self.clear_bg_image(),
+                             on_press=lambda *a: (self.clear_bg_image(),
                                                      toast('已清除图片背景', 1.0))))
         inner.add_widget(img_row)
 
@@ -800,8 +814,9 @@ class ReaderScreen(Screen):
         slider_ls.bind(value=_on_ls)
         inner.add_widget(slider_ls)
 
-        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
-                         on_release=lambda *a: popup.dismiss()))
+        # 使用 on_press 并增大按钮，确保瞬间响应
+        box.add_widget(B(text='关闭', size_hint_y=None, height=dp(50),
+                         on_press=lambda *a: popup.dismiss()))
         popup.open()
 
 
@@ -825,13 +840,6 @@ class NovelReaderApp(App):
         except Exception as e:
             print('mkdir error:', e)
 
-        self._debug_log_path = os.path.join(self.user_data_dir, 'debug.log')
-        try:
-            open(self._debug_log_path, 'w').close()
-        except Exception:
-            pass
-        self._log('=== app start ===')
-
         self._pending_cb = None
         self._pending_request = None
         self.library = self.load_library()
@@ -842,14 +850,6 @@ class NovelReaderApp(App):
         self.sm.add_widget(self.library_screen)
         self.sm.add_widget(self.reader_screen)
         return self.sm
-
-    def _log(self, msg):
-        try:
-            with open(self._debug_log_path, 'a', encoding='utf-8') as f:
-                f.write('[%s] %s\n' % (time.strftime('%H:%M:%S'), msg))
-        except Exception:
-            pass
-        print('[DEBUG]', msg)
 
     def on_start(self):
         self.library_screen.refresh()
@@ -928,14 +928,12 @@ class NovelReaderApp(App):
         toast('已删除《%s》' % book.title)
 
     def pick_file(self):
-        self._log('pick_file clicked')
         if IS_ANDROID:
             self._pick_android('*/*', REQ_PICK_FILE, self._on_pick_txt)
         else:
             self._pick_desktop_txt()
 
     def pick_image(self):
-        self._log('pick_image clicked')
         if IS_ANDROID:
             self._pick_android('image/*', REQ_PICK_IMAGE, self._on_pick_image)
         else:
@@ -951,22 +949,17 @@ class NovelReaderApp(App):
             intent.addCategory(Intent.CATEGORY_OPENABLE)
             self._pending_cb = cb
             self._pending_request = req
-            self._log('pick_android: starting mime=%s req=%x' % (mime, req))
             try:
                 activity.unbind(on_activity_result=self._on_activity_result)
             except Exception:
                 pass
             activity.bind(on_activity_result=self._on_activity_result)
             PythonActivity.mActivity.startActivityForResult(intent, req)
-            self._log('pick_android: startActivityForResult OK')
         except Exception as e:
-            self._log('pick_android ERROR: %r' % e)
             toast('打开文件选择器失败: %s' % e)
 
     def _on_activity_result(self, requestCode, resultCode, intent):
         try:
-            self._log('=== on_activity_result === req=%s res=%s intent=%s' % (
-                requestCode, resultCode, intent is not None))
             uri_str = None
             if intent is not None:
                 try:
@@ -978,8 +971,7 @@ class NovelReaderApp(App):
                     if uri is not None:
                         uri_str = str(uri.toString())
                 except Exception as e:
-                    self._log('extract uri error: %r' % e)
-            self._log('uri_str=%s' % uri_str)
+                    pass
 
             pending_cb = getattr(self, '_pending_cb', None)
             self._pending_cb = None
@@ -992,35 +984,26 @@ class NovelReaderApp(App):
                 pass
 
             if requestCode not in (REQ_PICK_FILE, REQ_PICK_IMAGE):
-                self._log('unknown requestCode, ignore')
                 return
 
             if uri_str is None:
-                self._log('no uri (user canceled?)')
                 Clock.schedule_once(lambda dt: toast('未选择文件'), 0)
                 return
 
             Clock.schedule_once(
                 lambda dt: self._do_pick_uri(pending_cb, uri_str), 0)
         except Exception as e:
-            import traceback as tb
-            self._log('on_activity_result ERROR:\n' + tb.format_exc())
+            pass
 
     def _do_pick_uri(self, cb, uri_str):
         try:
-            self._log('_do_pick_uri START uri=%s' % uri_str)
             Uri = autoclass('android.net.Uri')
             uri = Uri.parse(uri_str)
             name = self._query_name(uri) or 'novel.txt'
-            self._log('_do_pick_uri name=%s' % name)
             data = self._read_uri(uri)
-            self._log('_do_pick_uri read %d bytes' % len(data))
             if cb:
                 cb(name, data)
-                self._log('_do_pick_uri cb OK')
         except Exception as e:
-            import traceback as tb
-            self._log('_do_pick_uri ERROR:\n' + tb.format_exc())
             toast('读取文件失败: %s' % e)
 
     def _query_name(self, uri):
@@ -1028,16 +1011,13 @@ class NovelReaderApp(App):
             resolver = mActivity.getContentResolver()
             cur = resolver.query(uri, None, None, None, None)
             if cur is None:
-                self._log('query returned None cursor')
                 return None
             try:
                 idx = cur.getColumnIndex('_display_name')
                 if idx >= 0 and cur.moveToFirst():
                     n = cur.getString(idx)
-                    self._log('query name = %s' % n)
                     return n
                 else:
-                    self._log('query: no _display_name column')
                     return None
             finally:
                 try:
@@ -1045,11 +1025,9 @@ class NovelReaderApp(App):
                 except Exception:
                     pass
         except Exception as e:
-            self._log('query_name error: %r' % e)
             return None
 
     def _read_uri(self, uri):
-        self._log('_read_uri using ParcelFileDescriptor method')
         resolver = mActivity.getContentResolver()
         pfd = resolver.openFileDescriptor(uri, "r")
         if not pfd:
@@ -1059,10 +1037,8 @@ class NovelReaderApp(App):
             pfd.close()
             with os.fdopen(fd, 'rb') as f:
                 data = f.read()
-            self._log('_read_uri read %d bytes successfully' % len(data))
             return data
         except Exception as e:
-            self._log('detachFd method ERROR: %r' % e)
             raise e
 
     def _pick_desktop_txt(self):
@@ -1097,13 +1073,10 @@ class NovelReaderApp(App):
             toast('无法打开图片选择器: %s' % e)
 
     def _on_pick_txt(self, filename, data):
-        self._log('_on_pick_txt name=%s size=%d' % (filename, len(data)))
         self._import_book(data, filename)
 
     def _import_book(self, data, filename):
         try:
-            self._log('_import_book START name=%s size=%d' % (filename, len(data)))
-            
             bid = hashlib.md5(data).hexdigest()[:12]
             rel = 'books/%s.txt' % bid
             abs_path = os.path.join(self.user_data_dir, rel)
@@ -1111,18 +1084,14 @@ class NovelReaderApp(App):
             os.makedirs(os.path.dirname(abs_path), exist_ok=True)
             with open(abs_path, 'wb') as f:
                 f.write(data)
-                
-            self._log('_import_book: saved to %s' % abs_path)
 
             text = decode_bytes(data)
             if not text.strip():
-                self._log('_import_book: text is empty')
                 toast('文件内容为空')
                 return
                 
             title = os.path.splitext(filename)[0] or '未命名'
             chapters = parse_chapters(text)
-            self._log('_import_book: title=%s chapters=%d' % (title, len(chapters)))
 
             book = Book({
                 'id': bid, 'title': title, 'filename': rel,
@@ -1135,14 +1104,10 @@ class NovelReaderApp(App):
             self.library.insert(0, book)
             self.save_library()
             self.library_screen.refresh()
-            self._log('_import_book: DONE, library size=%d' % len(self.library))
             toast('导入成功：《%s》共 %d 章' % (title, len(chapters)))
         except Exception as e:
-            import traceback as tb
-            err_str = tb.format_exc()
-            self._log('_import_book ERROR:\n' + err_str)
-            
-            popup = Popup(title='导入失败', title_font=FONT_NAME, size_hint=(0.95, 0.7))
+            err_str = traceback.format_exc()
+            popup = Popup(title='导入失败', title_font=FONT_NAME, auto_dismiss=False, size_hint=(0.95, 0.7))
             box = BoxLayout(orientation='vertical', spacing=dp(4), padding=dp(6))
             lbl = L(text=err_str, halign='left', valign='top', size_hint_y=None, font_size=sp(12))
             lbl.bind(texture_size=lambda *a: setattr(lbl, 'height', lbl.texture_size[1]))
@@ -1151,12 +1116,11 @@ class NovelReaderApp(App):
             sv.add_widget(lbl)
             box.add_widget(sv)
             box.add_widget(B(text='关闭', size_hint_y=None, height=dp(44),
-                             on_release=lambda *a: popup.dismiss()))
+                             on_press=lambda *a: popup.dismiss()))
             popup.content = box
             popup.open()
 
     def _on_pick_image(self, filename, data):
-        self._log('_on_pick_image name=%s size=%d' % (filename, len(data)))
         self._import_bg_image(data, filename)
 
     def _import_bg_image(self, data, filename):
@@ -1183,7 +1147,6 @@ class NovelReaderApp(App):
             self.reader_screen.set_bg_image(rel)
             toast('背景图片已应用')
         except Exception as e:
-            self._log('_import_bg_image ERROR: %r' % e)
             toast('设置背景失败: %s' % e)
 
 
