@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 TXT 小说阅读器（Kivy / Android）
-纯阅读版：极速滑动、无 TTS、无自动下一章、左滑删除
+纯阅读版：极速滑动、无 TTS、无自动下一章、长按多选删除
 """
 import os
 import re
@@ -21,14 +21,13 @@ from kivy.core.text import LabelBase
 from kivy.core.image import Image as CoreImage
 from kivy.core.window import Window
 from kivy.metrics import dp, sp
-from kivy.animation import Animation
 from kivy.uix.screenmanager import ScreenManager, Screen, SlideTransition
 from kivy.uix.boxlayout import BoxLayout
-from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
 from kivy.uix.button import Button
+from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.popup import Popup
 from kivy.uix.slider import Slider
 from kivy.graphics import Color, Rectangle
@@ -241,129 +240,99 @@ class ParagraphLabel(Label):
 
 
 # ============================================================
-# 左滑删除 - 书本显示区
+# 书架条目（支持长按多选）
 # ============================================================
-class _OpenArea(BoxLayout):
-    def __init__(self, book, **kw):
+class BookItem(ButtonBehavior, BoxLayout):
+    def __init__(self, book, library_screen, **kw):
         super().__init__(**kw)
+        self.book = book
+        self.library_screen = library_screen
         self.orientation = 'vertical'
+        self.size_hint_y = None
+        self.height = dp(78)
         self.padding = (dp(14), dp(8))
         self.spacing = dp(2)
         
+        self._long_press_ev = None
+        self._start_pos = None
+        self._just_long_pressed = False
+        
         with self.canvas.before:
-            Color(1, 1, 1, 1)
+            self._bg_color = Color(1, 1, 1, 1)
             self._rect = Rectangle(pos=self.pos, size=self.size)
         self.bind(pos=self._sync, size=self._sync)
-
+        
+        self.lbl_title = L(text=book.title, bold=True, font_size=sp(17), color=(0.15, 0.15, 0.15, 1), halign='left', valign='middle', size_hint_y=0.6, text_size=(None, None))
+        self.add_widget(self.lbl_title)
+        
         prog = book.progress or {}
         ch_idx = prog.get('chapter', 0)
         ch_title = ''
         if book.chapters and 0 <= ch_idx < len(book.chapters):
             ch_title = book.chapters[ch_idx].get('title', '')
-            
-        self.add_widget(L(text=book.title, bold=True, font_size=sp(17),
-                          color=(0.15, 0.15, 0.15, 1),
-                          halign='left', valign='middle',
-                          size_hint_y=0.6,
-                          text_size=(None, None)))
-        self.add_widget(L(text='已读：%s' % (ch_title or '未开始'),
-                          font_size=sp(12), color=(0.5, 0.5, 0.5, 1),
-                          halign='left', valign='middle',
-                          size_hint_y=0.4))
+        self.lbl_sub = L(text='已读：%s' % (ch_title or '未开始'), font_size=sp(12), color=(0.5, 0.5, 0.5, 1), halign='left', valign='middle', size_hint_y=0.4)
+        self.add_widget(self.lbl_sub)
+
+        self.bind(on_release=self._on_release)
 
     def _sync(self, *a):
         self._rect.pos = self.pos
         self._rect.size = self.size
 
-
-class BookItem(FloatLayout):
-    def __init__(self, book, on_open, on_delete, **kw):
-        super().__init__(**kw)
-        self.book = book
-        self.on_open = on_open
-        self.size_hint_y = None
-        self.height = dp(78)
-        
-        # 底层：删除按钮
-        self.del_btn = B(text='删除', size_hint=(None, 1), width=dp(70),
-                         pos_hint={'right': 1},
-                         background_color=(0.85, 0.3, 0.3, 1),
-                         on_press=lambda *a: on_delete(book)) 
-        self.add_widget(self.del_btn)
-
-        # 顶层：书籍信息
-        self.content = _OpenArea(book, size_hint=(1, 1))
-        self.add_widget(self.content)
-
-    def close_swipe(self):
-        """收回左滑菜单"""
-        if self.content.x < 0:
-            Animation(x=0, d=0.1).start(self.content)
+    def _on_release(self, *a):
+        if getattr(self, '_just_long_pressed', False):
+            self._just_long_pressed = False
+            return
+        if self.library_screen.selection_mode:
+            self.library_screen.toggle_selection(self.book.id)
+        else:
+            self.library_screen.open_book(self.book)
 
     def on_touch_down(self, touch):
         if self.collide_point(*touch.pos):
-            # 如果已经滑开
-            if self.content.x < 0:
-                # 如果点击的是右侧“删除”按钮区域，事件放行给底层的 del_btn
-                if touch.x > self.width - self.del_btn.width:
-                    return super().on_touch_down(touch)
-                else:
-                    # 点击左侧正文区域，收回菜单，并阻断事件（外层 LibraryScreen 也会拦截，这里双保险）
-                    self.close_swipe()
-                    return True
-
-            # 正常状态，记录初始触摸点
-            touch.ud['start_x'] = touch.x
-            touch.ud['start_y'] = touch.y
-            touch.ud['content_start_x'] = self.content.x
-            touch.ud['is_swiping'] = False
-            
+            if not self.library_screen.selection_mode:
+                self._start_pos = touch.pos
+                self._long_press_ev = Clock.schedule_once(self._trigger_long_press, 0.6)
         return super().on_touch_down(touch)
 
     def on_touch_move(self, touch):
-        if 'start_x' not in touch.ud:
-            return super().on_touch_move(touch)
-
-        if self.collide_point(*touch.pos):
-            dx = touch.x - touch.ud['start_x']
-            dy = touch.y - touch.ud['start_y']
-            
-            if not touch.ud['is_swiping']:
-                if abs(dx) > dp(5) and abs(dx) > abs(dy):
-                    touch.ud['is_swiping'] = True
-                    touch.grab(self)
-            
-            if touch.ud['is_swiping'] and touch.grab_current is self:
-                new_x = touch.ud['content_start_x'] + dx
-                if new_x > 0: 
-                    new_x = 0
-                if new_x < -self.del_btn.width: 
-                    new_x = -self.del_btn.width
-                self.content.x = new_x
-                return True 
-                    
+        if self._start_pos:
+            dx = touch.x - self._start_pos[0]
+            dy = touch.y - self._start_pos[1]
+            if dx*dx + dy*dy > 225: # 15dp 的平方
+                self._cancel_long_press()
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
-        if touch.grab_current is self:
-            touch.ungrab(self)
-            if touch.ud.get('is_swiping', False):
-                if self.content.x < -self.del_btn.width / 2:
-                    Animation(x=-self.del_btn.width, d=0.1).start(self.content)
-                else:
-                    Animation(x=0, d=0.1).start(self.content)
-                return True
-                
-        if self.collide_point(*touch.pos) and 'start_x' in touch.ud:
-            dx = touch.x - touch.ud['start_x']
-            dy = touch.y - touch.ud['start_y']
-            
-            if not touch.ud.get('is_swiping', False):
-                if abs(dx) < dp(10) and abs(dy) < dp(10) and touch.ud.get('content_start_x') == 0:
-                    self.on_open(self.book)
-                    return True
-                    
+        self._cancel_long_press()
         return super().on_touch_up(touch)
+
+    def _cancel_long_press(self):
+        if self._long_press_ev:
+            self._long_press_ev.cancel()
+            self._long_press_ev = None
+        self._start_pos = None
+
+    def _trigger_long_press(self, dt):
+        self._cancel_long_press()
+        if not self.library_screen.selection_mode:
+            self.library_screen.enter_selection_mode(self.book.id)
+            self._just_long_pressed = True
+            try:
+                from jnius import autoclass
+                Context = autoclass('android.content.Context')
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                vibrator = PythonActivity.mActivity.getSystemService(Context.VIBRATOR_SERVICE)
+                if vibrator and vibrator.hasVibrator():
+                    vibrator.vibrate(50)
+            except:
+                pass
+
+    def set_selected(self, selected):
+        if selected:
+            self._bg_color.rgba = (0.85, 0.92, 1, 1) # 淡蓝色
+        else:
+            self._bg_color.rgba = (1, 1, 1, 1)
 
 
 # ============================================================
@@ -373,88 +342,131 @@ class LibraryScreen(Screen):
     def __init__(self, **kw):
         super().__init__(**kw)
         self.app = App.get_running_app()
+        self.selection_mode = False
+        self.selected_books = set()
+        self.book_widgets = {}
+        
         with self.canvas.before:
             Color(*get_color_from_hex('#F0F0F0'))
             self._bg = Rectangle(pos=self.pos, size=self.size)
         self.bind(pos=self._sync_bg, size=self._sync_bg)
 
         root = BoxLayout(orientation='vertical')
-        top = BoxLayout(size_hint_y=None, height=dp(52), padding=(dp(10), 0),
-                        spacing=dp(4))
-        top.add_widget(L(text='我的书架', font_size=sp(20), bold=True,
-                         halign='left', valign='middle',
-                         text_size=(None, None)))
-        top.add_widget(B(text='+ 导入', size_hint=(None, 1), width=dp(80),
-                         font_size=sp(14), on_press=lambda *a: self.app.pick_file()))
-        root.add_widget(top)
+        
+        self.top_bar = BoxLayout(size_hint_y=None, height=dp(52), padding=(dp(10), 0), spacing=dp(4))
+        self.lbl_title = L(text='我的书架', font_size=sp(20), bold=True, halign='left', valign='middle', text_size=(None, None))
+        self.btn_import = B(text='+ 导入', size_hint=(None, 1), width=dp(80), font_size=sp(14), on_press=lambda *a: self.app.pick_file())
+        self.btn_cancel = B(text='取消', size_hint=(None, 1), width=dp(60), font_size=sp(14), background_color=(0.55, 0.55, 0.55, 1), on_press=self.exit_selection_mode)
+        self.btn_delete = B(text='删除', size_hint=(None, 1), width=dp(60), font_size=sp(14), background_color=(0.85, 0.3, 0.3, 1), on_press=self.delete_selected)
+        
+        self.top_bar.add_widget(self.lbl_title)
+        self.top_bar.add_widget(self.btn_import)
+        self.top_bar.add_widget(self.btn_cancel)
+        self.top_bar.add_widget(self.btn_delete)
+        root.add_widget(self.top_bar)
 
         self.sv = ScrollView(scroll_timeout=100, scroll_distance=dp(20))
-        self.list_box = GridLayout(cols=1, spacing=dp(2), size_hint_y=None,
-                                   padding=(0, dp(4)))
+        self.list_box = GridLayout(cols=1, spacing=dp(2), size_hint_y=None, padding=(0, dp(4)))
         self.list_box.bind(minimum_height=self.list_box.setter('height'))
         self.sv.add_widget(self.list_box)
         root.add_widget(self.sv)
         self.add_widget(root)
-
-    def on_touch_down(self, touch):
-        # 全局拦截：只要有触摸发生，检查是否有滑开的书籍
-        for child in self.list_box.children:
-            if isinstance(child, BookItem):
-                if child.content.x < 0:
-                    # 判断当前点击是否点在它的“删除”按钮上
-                    is_del_btn = False
-                    if child.collide_point(*touch.pos):
-                        if touch.x > child.width - child.del_btn.width:
-                            is_del_btn = True
-                    
-                    # 如果点的不是删除按钮，收回菜单
-                    if not is_del_btn:
-                        child.close_swipe()
-                        
-        return super().on_touch_down(touch)
+        
+        self.update_top_bar()
 
     def _sync_bg(self, *a):
         self._bg.pos = self.pos
         self._bg.size = self.size
 
+    def update_top_bar(self):
+        if self.selection_mode:
+            self.lbl_title.text = '已选 %d 项' % len(self.selected_books)
+            self.btn_import.opacity = 0
+            self.btn_import.disabled = True
+            self.btn_cancel.opacity = 1
+            self.btn_cancel.disabled = False
+            self.btn_delete.opacity = 1
+            self.btn_delete.disabled = False
+        else:
+            self.lbl_title.text = '我的书架'
+            self.btn_import.opacity = 1
+            self.btn_import.disabled = False
+            self.btn_cancel.opacity = 0
+            self.btn_cancel.disabled = True
+            self.btn_delete.opacity = 0
+            self.btn_delete.disabled = True
+
+    def enter_selection_mode(self, book_id):
+        self.selection_mode = True
+        self.selected_books.clear()
+        self.selected_books.add(book_id)
+        self._refresh_widgets_selection()
+        self.update_top_bar()
+
+    def exit_selection_mode(self, *args):
+        self.selection_mode = False
+        self.selected_books.clear()
+        self._refresh_widgets_selection()
+        self.update_top_bar()
+
+    def toggle_selection(self, book_id):
+        if book_id in self.selected_books:
+            self.selected_books.remove(book_id)
+            if len(self.selected_books) == 0:
+                self.exit_selection_mode()
+                return
+        else:
+            self.selected_books.add(book_id)
+        self._refresh_widgets_selection()
+        self.update_top_bar()
+
+    def _refresh_widgets_selection(self):
+        for bid, w in self.book_widgets.items():
+            w.set_selected(bid in self.selected_books)
+
+    def delete_selected(self, *args):
+        if not self.selected_books:
+            return
+        count = len(self.selected_books)
+        content = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(12))
+        content.add_widget(L(text='确定删除选中的 %d 本书吗？\n删除后无法恢复。' % count, halign='center', valign='middle', text_size=(dp(280), None)))
+        
+        btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(8))
+        popup = Popup(title='删除书籍', title_font=FONT_NAME, auto_dismiss=False, content=content, size_hint=(0.82, 0.32))
+        
+        btns.add_widget(B(text='取消', background_color=(0.55, 0.55, 0.55, 1), on_press=lambda *a: popup.dismiss()))
+        
+        def do_del(*a):
+            popup.dismiss()
+            self.app.delete_books(list(self.selected_books))
+            self.exit_selection_mode()
+            
+        btns.add_widget(B(text='删除', background_color=(0.85, 0.3, 0.3, 1), on_press=do_del))
+        content.add_widget(btns)
+        popup.open()
+
     def refresh(self):
         self.list_box.clear_widgets()
+        self.book_widgets.clear()
         books = self.app.library
         if not books:
             self.list_box.add_widget(
-                L(text='书架空空如也\n点击右上角「+ 导入」添加小说',
+                L(text='书架空空如也\n点击右上角「+ 导入」添加小说\n长按书籍可多选删除',
                   halign='center', valign='middle', font_size=sp(15),
                   color=(0.55, 0.55, 0.55, 1), size_hint_y=None,
                   height=dp(180), text_size=(Window.width, None)))
             return
         for book in books:
-            self.list_box.add_widget(
-                BookItem(book, self._open, self._confirm_delete))
+            item = BookItem(book, self)
+            self.list_box.add_widget(item)
+            self.book_widgets[book.id] = item
+        self._refresh_widgets_selection()
+        self.update_top_bar()
 
-    def _open(self, book):
+    def open_book(self, book):
         self.app.reader_screen.open_book(book)
         self.app.sm.transition = SlideTransition(direction='left')
         self.app.sm.current = 'reader'
-
-    def _confirm_delete(self, book):
-        content = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(12))
-        content.add_widget(L(text='确定删除《%s》吗？\n删除后无法恢复。' % book.title,
-                             halign='center', valign='middle',
-                             text_size=(dp(280), None)))
-        btns = BoxLayout(size_hint_y=None, height=dp(50), spacing=dp(8))
-        popup = Popup(title='删除书籍', title_font=FONT_NAME, auto_dismiss=False,
-                      content=content, size_hint=(0.82, 0.32))
-        btns.add_widget(B(text='取消',
-                          background_color=(0.55, 0.55, 0.55, 1),
-                          on_press=lambda *a: popup.dismiss()))
-        def do_del(*a):
-            popup.dismiss()
-            self.app.delete_book(book)
-        btns.add_widget(B(text='删除',
-                          background_color=(0.85, 0.3, 0.3, 1),
-                          on_press=do_del))
-        content.add_widget(btns)
-        popup.open()
 
 
 # ============================================================
@@ -914,49 +926,52 @@ class NovelReaderApp(App):
         except Exception as e:
             print('save library error:', e)
 
-    def delete_book(self, book):
+    def delete_books(self, book_ids):
+        books_to_delete = [b for b in self.library if b.id in book_ids]
         rs = self.reader_screen
-        if rs.book is not None and rs.book.id == book.id:
-            for attr in ('_save_ev', '_setting_save_ev'):
-                ev = getattr(rs, attr, None)
-                if ev is not None:
-                    try:
-                        ev.cancel()
-                    except Exception:
-                        pass
-                    setattr(rs, attr, None)
-            rs.book = None
-            rs.book_text = ''
-            rs.chapters = []
-            rs.para_texts = []
-            rs.para_widgets = []
-            rs.current_chapter = 0
-            try:
-                rs.content.clear_widgets()
-                rs.lbl_chapter.text = ''
-                rs._bg_img_rect.texture = None
-                rs._bg_img_color.rgba = (1, 1, 1, 0)
-                rs._bg_overlay_color.rgba = (0, 0, 0, 0)
-            except Exception:
-                pass
-        if book.filename:
-            try:
-                p = os.path.join(self.user_data_dir, book.filename)
-                if os.path.exists(p):
-                    os.remove(p)
-            except Exception as e:
-                print('delete txt error:', e)
-        if book.bg_image:
-            try:
-                p = os.path.join(self.user_data_dir, book.bg_image)
-                if os.path.exists(p):
-                    os.remove(p)
-            except Exception as e:
-                print('delete bg error:', e)
-        self.library = [b for b in self.library if b.id != book.id]
+        for book in books_to_delete:
+            if rs.book is not None and rs.book.id == book.id:
+                for attr in ('_save_ev', '_setting_save_ev'):
+                    ev = getattr(rs, attr, None)
+                    if ev is not None:
+                        try:
+                            ev.cancel()
+                        except Exception:
+                            pass
+                        setattr(rs, attr, None)
+                rs.book = None
+                rs.book_text = ''
+                rs.chapters = []
+                rs.para_texts = []
+                rs.para_widgets = []
+                rs.current_chapter = 0
+                try:
+                    rs.content.clear_widgets()
+                    rs.lbl_chapter.text = ''
+                    rs._bg_img_rect.texture = None
+                    rs._bg_img_color.rgba = (1, 1, 1, 0)
+                    rs._bg_overlay_color.rgba = (0, 0, 0, 0)
+                except Exception:
+                    pass
+            if book.filename:
+                try:
+                    p = os.path.join(self.user_data_dir, book.filename)
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+            if book.bg_image:
+                try:
+                    p = os.path.join(self.user_data_dir, book.bg_image)
+                    if os.path.exists(p):
+                        os.remove(p)
+                except Exception:
+                    pass
+
+        self.library = [b for b in self.library if b.id not in book_ids]
         self.save_library()
         self.library_screen.refresh()
-        toast('已删除《%s》' % book.title)
+        toast('已删除 %d 本书' % len(books_to_delete))
 
     def pick_file(self):
         if IS_ANDROID:
