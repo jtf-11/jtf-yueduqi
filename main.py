@@ -99,7 +99,7 @@ def L(text='', **kw):
 def B(text='', **kw):
     kw.setdefault('font_name', FONT_NAME)
     kw.setdefault('background_normal', '')
-    kw.setdefault('background_down', '') # 取消按下动画
+    kw.setdefault('background_down', '') 
     kw.setdefault('background_color', (0.25, 0.55, 0.85, 1))
     kw.setdefault('color', (1, 1, 1, 1))
     return Button(text=text, **kw)
@@ -288,65 +288,69 @@ class BookItem(FloatLayout):
         self.del_btn = B(text='删除', size_hint=(None, 1), width=dp(70),
                          pos_hint={'right': 1},
                          background_color=(0.85, 0.3, 0.3, 1),
-                         on_press=lambda *a: on_delete(book)) # 使用 on_press 响应更快
+                         on_press=lambda *a: on_delete(book))
         self.add_widget(self.del_btn)
 
         # 顶层：书籍信息
         self.content = _OpenArea(book, size_hint=(1, 1))
         self.add_widget(self.content)
 
-        self._touch_start_x = 0
-        self._touch_start_y = 0
-        self._content_start_x = 0
-        self._is_swiping = False
-
     def on_touch_down(self, touch):
         if self.collide_point(*touch.pos):
-            self._touch_start_x = touch.x
-            self._touch_start_y = touch.y
-            self._content_start_x = self.content.x
-            self._is_swiping = False
-            return super().on_touch_down(touch)
-        return False
+            touch.ud['start_x'] = touch.x
+            touch.ud['start_y'] = touch.y
+            touch.ud['content_start_x'] = self.content.x
+            touch.ud['is_swiping'] = False
+            
+            # 如果点击时是滑开状态，先收回
+            if self.content.x != 0:
+                touch.ud['is_canceled'] = True
+                Animation(x=0, d=0.1).start(self.content)
+                return True
+        return super().on_touch_down(touch)
 
     def on_touch_move(self, touch):
-        if hasattr(self, '_touch_start_x'):
-            dx = touch.x - self._touch_start_x
-            dy = touch.y - self._touch_start_y
+        if self.collide_point(*touch.pos) and 'start_x' in touch.ud:
+            dx = touch.x - touch.ud['start_x']
+            dy = touch.y - touch.ud['start_y']
             
-            if not self._is_swiping:
-                if abs(dx) > dp(10) and abs(dx) > abs(dy) * 1.5:
-                    self._is_swiping = True
-                    touch.grab(self)
-            
-            if self._is_swiping and touch.grab_current is self:
-                new_x = self._content_start_x + dx
-                if new_x > 0: new_x = 0
-                if new_x < -self.del_btn.width: new_x = -self.del_btn.width
-                self.content.x = new_x
-                return True
+            if not touch.ud.get('is_canceled', False):
+                if not touch.ud['is_swiping']:
+                    # 降低判定门槛：只要水平移动大于 dp(5) 且大于垂直位移
+                    if abs(dx) > dp(5) and abs(dx) > abs(dy):
+                        touch.ud['is_swiping'] = True
+                        touch.grab(self)
+                
+                if touch.ud['is_swiping'] and touch.grab_current is self:
+                    new_x = touch.ud['content_start_x'] + dx
+                    if new_x > 0: 
+                        new_x = 0
+                    if new_x < -self.del_btn.width: 
+                        new_x = -self.del_btn.width
+                    self.content.x = new_x
+                    return True # 阻止 ScrollView 滚动
+                    
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
-        if hasattr(self, '_touch_start_x') and getattr(self, '_is_swiping', False) and touch.grab_current is self:
+        if touch.grab_current is self:
             touch.ungrab(self)
-            self._is_swiping = False
-            dx = touch.x - self._touch_start_x
-            if self.content.x < -self.del_btn.width / 2:
-                Animation(x=-self.del_btn.width, d=0.1).start(self.content)
-            else:
-                Animation(x=0, d=0.1).start(self.content)
-            
-            if abs(dx) < dp(10) and self._content_start_x == 0:
-                self.on_open(self.book)
-            return True
-        
-        if hasattr(self, '_touch_start_x') and not getattr(self, '_is_swiping', False):
-            dx = touch.x - self._touch_start_x
-            dy = touch.y - self._touch_start_y
-            if abs(dx) < dp(10) and abs(dy) < dp(10) and self._content_start_x == 0:
-                self.on_open(self.book)
-        
+            if touch.ud.get('is_swiping', False):
+                # 超过一半吸附，否则回弹
+                if self.content.x < -self.del_btn.width / 2:
+                    Animation(x=-self.del_btn.width, d=0.1).start(self.content)
+                else:
+                    Animation(x=0, d=0.1).start(self.content)
+                return True
+                
+        if self.collide_point(*touch.pos) and 'start_x' in touch.ud:
+            dx = touch.x - touch.ud['start_x']
+            dy = touch.y - touch.ud['start_y']
+            if not touch.ud.get('is_swiping', False) and not touch.ud.get('is_canceled', False):
+                if abs(dx) < dp(10) and abs(dy) < dp(10):
+                    self.on_open(self.book)
+                    return True
+                    
         return super().on_touch_up(touch)
 
 
@@ -739,7 +743,6 @@ class ReaderScreen(Screen):
             g.add_widget(btn)
         sv.add_widget(g)
         box.add_widget(sv)
-        # 使用 on_press 并增大按钮，确保瞬间响应
         box.add_widget(B(text='关闭', size_hint_y=None, height=dp(50),
                          on_press=lambda *a: popup.dismiss()))
         popup.open()
@@ -814,7 +817,6 @@ class ReaderScreen(Screen):
         slider_ls.bind(value=_on_ls)
         inner.add_widget(slider_ls)
 
-        # 使用 on_press 并增大按钮，确保瞬间响应
         box.add_widget(B(text='关闭', size_hint_y=None, height=dp(50),
                          on_press=lambda *a: popup.dismiss()))
         popup.open()
